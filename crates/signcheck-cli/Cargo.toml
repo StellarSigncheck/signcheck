@@ -1,0 +1,20 @@
+[package]
+name = "signcheck-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "stellar-signcheck"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+signcheck-xdr = { path = "../signcheck-xdr" }
+
+[dev-dependencies]
+base64.workspace = true
+stellar-xdr.workspace = true

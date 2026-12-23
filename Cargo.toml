@@ -1,0 +1,23 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/signcheck-xdr",
+    "crates/signcheck-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+repository = "https://github.com/StellarSigncheck/signcheck"
+
+[workspace.dependencies]
+base64 = "0.22"
+clap = { version = "4.5", features = ["derive"] }
+hex = "0.4"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+stellar-strkey = "=1.0.1"
+stellar-xdr = { version = "=30.0.0", features = ["std"] }
+thiserror = "2.0"
