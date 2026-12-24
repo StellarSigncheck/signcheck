@@ -22,10 +22,12 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Run Gitleaks
-        uses: gitleaks/gitleaks-action@ff98106e4c7b2bc287b24eaf42907196329070c7 # v2
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Run Gitleaks secret scan
+        run: |
+          GITLEAKS_VERSION="8.24.2"
+          curl -sSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz" -o /tmp/gitleaks.tar.gz
+          tar -xzf /tmp/gitleaks.tar.gz -C /tmp gitleaks
+          /tmp/gitleaks git --verbose --redact .
 
   dependency-audit:
     name: Dependency Audit (cargo-audit)
@@ -58,8 +60,8 @@ jobs:
 
       - name: Generate and validate CycloneDX JSON SBOM
         run: |
-          cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
-          mv sbom.cdx.json signcheck-v0.1.0-sbom.cdx.json
+          cargo cyclonedx --manifest-path crates/signcheck-cli/Cargo.toml --format json --spec-version 1.5 --override-filename sbom
+          mv crates/signcheck-cli/sbom.cdx.json signcheck-v0.1.0-sbom.cdx.json
           python3 -c '
           import json
           with open("signcheck-v0.1.0-sbom.cdx.json") as f:

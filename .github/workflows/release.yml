@@ -95,8 +95,8 @@ jobs:
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag || 'v0.1.0-dryrun' }}
         run: |
           cargo install cargo-cyclonedx --locked
-          cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
-          mv sbom.cdx.json "release-assets/stellar-signcheck-${TAG}-sbom.cdx.json"
+          cargo cyclonedx --manifest-path crates/signcheck-cli/Cargo.toml --format json --spec-version 1.5 --override-filename sbom
+          mv crates/signcheck-cli/sbom.cdx.json "release-assets/stellar-signcheck-${TAG}-sbom.cdx.json"
 
       - name: Upload final release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
