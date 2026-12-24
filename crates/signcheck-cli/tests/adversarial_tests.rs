@@ -373,6 +373,34 @@ allow_underlying_contracts = ["W_INVALID_STRKEY"]
         .iter()
         .any(|u| u["kind"] == "cap85_external_executable"));
 
+    // Expired auth check via CLI --reference-ledger 1000000 (entry expires at 999_999 < 1_000_000)
+    let out_exp = run_with_stdin(
+        &[
+            "check",
+            "-",
+            "--policy",
+            policy_path.to_str().unwrap(),
+            "--input-format",
+            "binary",
+            "--payload-type",
+            "auth-entry",
+            "--reference-ledger",
+            "1000000",
+            "--format",
+            "json",
+        ],
+        &to_xdr(&entry),
+    );
+    assert_eq!(out_exp.status.code(), Some(2));
+    let j_exp: serde_json::Value = serde_json::from_slice(&out_exp.stdout).unwrap();
+    assert_eq!(j_exp["verdict"], "BLOCK");
+    assert!(j_exp["findings"].as_array().unwrap().iter().any(|f| {
+        f["rule_id"] == "SC-SOROBAN-003"
+            && f["message"]
+                .as_str()
+                .is_some_and(|m| m.to_lowercase().contains("expired"))
+    }));
+
     let _ = fs::remove_dir_all(&dir);
 }
 
