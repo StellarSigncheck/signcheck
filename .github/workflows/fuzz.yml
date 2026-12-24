@@ -1,0 +1,39 @@
+name: Fuzz
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "fuzz/**"
+      - "crates/signcheck-xdr/**"
+      - "crates/signcheck-policy/**"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    - cron: "0 3 * * 0"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fuzz:
+    name: Cargo Fuzz (3 Targets)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Rust nightly toolchain
+        uses: dtolnay/rust-toolchain@433b34784f5b975f1a98afdfcd8723899f9db394 # nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --locked
+
+      - name: Run fuzz_xdr_envelope
+        run: cargo +nightly fuzz run fuzz_xdr_envelope -- -max_total_time=20 -max_len=1500000
+
+      - name: Run fuzz_xdr_auth_entry
+        run: cargo +nightly fuzz run fuzz_xdr_auth_entry -- -max_total_time=20 -max_len=1500000
+
+      - name: Run fuzz_policy_toml
+        run: cargo +nightly fuzz run fuzz_policy_toml -- -max_total_time=20 -max_len=262144

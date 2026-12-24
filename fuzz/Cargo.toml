@@ -1,0 +1,36 @@
+[package]
+name = "signcheck-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+signcheck-xdr = { path = "../crates/signcheck-xdr" }
+signcheck-policy = { path = "../crates/signcheck-policy" }
+
+[[bin]]
+name = "fuzz_xdr_envelope"
+path = "fuzz_targets/fuzz_xdr_envelope.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_xdr_auth_entry"
+path = "fuzz_targets/fuzz_xdr_auth_entry.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_policy_toml"
+path = "fuzz_targets/fuzz_policy_toml.rs"
+test = false
+doc = false
+bench = false

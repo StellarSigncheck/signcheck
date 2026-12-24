@@ -1,0 +1,8 @@
+schema_version = "1"
+expected_network = "testnet"
+
+[rules.classic_account_merge]
+severity = "block"
+
+[rules.classic_max_fee]
+max_fee_stroops = 10000
