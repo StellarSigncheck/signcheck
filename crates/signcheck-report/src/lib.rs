@@ -1,0 +1,445 @@
+use std::fmt::Write as _;
+
+use serde::Serialize;
+use serde_json::{json, Value};
+use signcheck_policy::{Finding, PolicyEvaluation, RuleResult, RuleStatus, Severity, Verdict};
+use signcheck_xdr::{
+    CoverageSummary, EvidenceClass, EvidenceSource, InputSummary, InspectionReport,
+    NetworkContextReport, Observations, OperationDetail, UnresolvedItem, REPORT_SCHEMA_VERSION,
+};
+use thiserror::Error;
+
+pub const SARIF_SCHEMA_URL: &str = "https://json.schemastore.org/sarif-2.1.0.json";
+pub const SARIF_VERSION: &str = "2.1.0";
+pub const TOOL_NAME: &str = "stellar-signcheck";
+pub const TOOL_INFO_URI: &str = "https://github.com/StellarSigncheck/signcheck";
+
+#[derive(Debug, Error)]
+pub enum ReportError {
+    #[error("failed to serialize report: {0}")]
+    Serialize(#[from] serde_json::Error),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ReportVerdict {
+    Pass,
+    Block,
+    InspectOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyMetadata {
+    pub schema_version: String,
+    pub sha256: String,
+}
+
+/// Unified canonical report (`report_schema_version = "1"`) for both `inspect` and `check`.
+#[derive(Debug, Clone, Serialize)]
+pub struct Report {
+    pub report_schema_version: &'static str,
+    pub tool_version: String,
+    pub analysis_mode: &'static str,
+    pub network_context: NetworkContextReport,
+    pub input: InputSummary,
+    pub policy: Option<PolicyMetadata>,
+    pub verdict: ReportVerdict,
+    pub observations: Observations,
+    pub coverage: CoverageSummary,
+    pub findings: Vec<Finding>,
+    pub rule_results: Vec<RuleResult>,
+    pub unresolved_items: Vec<UnresolvedItem>,
+    pub evidence_sources: Vec<EvidenceSource>,
+}
+
+impl Report {
+    /// Build a canonical `INSPECT_ONLY` report from an offline `InspectionReport`.
+    pub fn from_inspection(insp: InspectionReport) -> Self {
+        Self {
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            tool_version: insp.tool_version,
+            analysis_mode: insp.analysis_mode,
+            network_context: insp.network_context,
+            input: insp.input,
+            policy: None,
+            verdict: ReportVerdict::InspectOnly,
+            observations: insp.observations,
+            coverage: insp.coverage,
+            findings: Vec::new(),
+            rule_results: Vec::new(),
+            unresolved_items: insp.unresolved_items,
+            evidence_sources: insp.evidence_sources,
+        }
+    }
+
+    /// Build a canonical `PASS | BLOCK` report from an offline `InspectionReport` and `PolicyEvaluation`.
+    pub fn from_check(insp: InspectionReport, eval: PolicyEvaluation) -> Self {
+        let mut evidence_sources = insp.evidence_sources;
+        evidence_sources.push(EvidenceSource {
+            source_type: "policy_toml",
+            description: format!(
+                "Policy TOML v{} (sha256:{})",
+                eval.policy_schema_version, eval.policy_sha256
+            ),
+            evidence_class: EvidenceClass::DecodedXdr,
+        });
+
+        let verdict = match eval.verdict {
+            Verdict::Pass => ReportVerdict::Pass,
+            Verdict::Block => ReportVerdict::Block,
+        };
+
+        Self {
+            report_schema_version: REPORT_SCHEMA_VERSION,
+            tool_version: insp.tool_version,
+            analysis_mode: insp.analysis_mode,
+            network_context: insp.network_context,
+            input: insp.input,
+            policy: Some(PolicyMetadata {
+                schema_version: eval.policy_schema_version.to_string(),
+                sha256: eval.policy_sha256,
+            }),
+            verdict,
+            observations: insp.observations,
+            coverage: insp.coverage,
+            findings: eval.findings,
+            rule_results: eval.rule_results,
+            unresolved_items: eval.unresolved_items,
+            evidence_sources,
+        }
+    }
+}
+
+/// Render canonical pretty-printed JSON with a trailing newline.
+pub fn render_json(report: &Report) -> Result<String, ReportError> {
+    let mut s = serde_json::to_string_pretty(report)?;
+    s.push('\n');
+    Ok(s)
+}
+
+/// Render a deterministic, plain-text human-readable summary (no ANSI escape codes, zero em dashes).
+pub fn render_human(report: &Report) -> String {
+    let mut out = String::new();
+    let verdict_str = match report.verdict {
+        ReportVerdict::Pass => "PASS",
+        ReportVerdict::Block => "BLOCK",
+        ReportVerdict::InspectOnly => "INSPECT_ONLY",
+    };
+
+    let _ = writeln!(
+        out,
+        "StellarSigncheck v{} ({})",
+        report.tool_version, report.analysis_mode
+    );
+    let _ = writeln!(out, "Verdict      : {verdict_str}");
+    let _ = writeln!(out, "Analysis mode: {}", report.analysis_mode);
+    let _ = writeln!(
+        out,
+        "Network      : {}",
+        match (
+            &report.network_context.alias,
+            &report.network_context.network_id
+        ) {
+            (Some(alias), Some(id)) => format!("{alias} ({id})"),
+            (None, Some(id)) => format!("custom ({id})"),
+            _ => "none (Level A network-independent)".to_string(),
+        }
+    );
+    let _ = writeln!(out, "Payload type : {}", report.input.payload_type);
+    if let Some(variant) = &report.input.envelope_variant {
+        let _ = writeln!(out, "Envelope     : {variant}");
+    }
+    let _ = writeln!(
+        out,
+        "Tx hash      : {}",
+        report.input.tx_hash.as_deref().unwrap_or("not_evaluated")
+    );
+    let _ = writeln!(
+        out,
+        "Signatures   : {} present (presence does not prove validity or threshold satisfaction offline)",
+        report.input.signature_count
+    );
+
+    if let Some(tx) = &report.observations.transaction {
+        let _ = writeln!(out, "Source       : {}", tx.source_account);
+        let _ = writeln!(out, "Fee (stroops): {}", tx.fee_stroops);
+        if let Some(outer) = tx.outer_fee_stroops {
+            let _ = writeln!(out, "Outer fee    : {outer}");
+        }
+        let _ = writeln!(out, "Operations   : {}", tx.operations.len());
+        for op in &tx.operations {
+            let _ = writeln!(out, "  [{}] {}", op.index, op.op_type);
+            if let OperationDetail::InvokeHostFunction {
+                host_function_type,
+                contract_id,
+                function_name,
+                auth_entries,
+            } = &op.detail
+            {
+                let _ = writeln!(
+                    out,
+                    "      host_function={} contract={} fn={} auth_entries={}",
+                    host_function_type,
+                    contract_id.as_deref().unwrap_or("-"),
+                    function_name.as_deref().unwrap_or("-"),
+                    auth_entries.len()
+                );
+            }
+        }
+    }
+
+    if let Some(auth) = &report.observations.standalone_auth_entry {
+        let _ = writeln!(
+            out,
+            "Auth entry   : {} ({})",
+            auth.credentials_type, auth.root_invocation.function_type
+        );
+    }
+
+    if !report.observations.cap84_addresses.is_empty() {
+        let _ = writeln!(
+            out,
+            "CAP-84 W...  : {} muxed contract address(es)",
+            report.observations.cap84_addresses.len()
+        );
+        for c in &report.observations.cap84_addresses {
+            let _ = writeln!(
+                out,
+                "  - {} (contract={}, mux_id={}, path={})",
+                c.muxed_contract_strkey, c.contract_id, c.mux_id, c.xdr_path
+            );
+        }
+    }
+
+    if !report.observations.cap85_executables.is_empty() {
+        let _ = writeln!(
+            out,
+            "CAP-85 ext   : {} external executable reference(s)",
+            report.observations.cap85_executables.len()
+        );
+        for c in &report.observations.cap85_executables {
+            let _ = writeln!(
+                out,
+                "  - owner={} tag='{}' status={} path={}",
+                c.executable_owner, c.tag, c.resolution_status, c.xdr_path
+            );
+        }
+    }
+
+    if !report.findings.is_empty() {
+        let _ = writeln!(out, "Findings     : {}", report.findings.len());
+        for f in &report.findings {
+            let sev = match f.severity {
+                Severity::Block => "BLOCK",
+                Severity::Warn => "WARN",
+                Severity::Info => "INFO",
+            };
+            let st = match f.status {
+                RuleStatus::Pass => "pass",
+                RuleStatus::Fail => "fail",
+                RuleStatus::Indeterminate => "indeterminate",
+            };
+            let _ = writeln!(
+                out,
+                "  - [{}|{}|{}] {} ({})",
+                f.rule_id, sev, st, f.message, f.xdr_path
+            );
+        }
+    }
+
+    if !report.unresolved_items.is_empty() {
+        let _ = writeln!(out, "Unresolved   : {}", report.unresolved_items.len());
+        for u in &report.unresolved_items {
+            let _ = writeln!(out, "  - [{}] {} ({})", u.kind, u.reason, u.xdr_path);
+        }
+    }
+
+    let _ = writeln!(
+        out,
+        "Note         : Soroban authorization trees record authorized intent only and are not complete execution traces."
+    );
+    out
+}
+
+struct SarifRuleDef {
+    id: &'static str,
+    name: &'static str,
+    short_description: &'static str,
+    default_level: &'static str,
+}
+
+const SARIF_RULES: &[SarifRuleDef] = &[
+    SarifRuleDef {
+        id: "SC-CLASSIC-001",
+        name: "ClassicAccountMerge",
+        short_description: "AccountMerge operation present",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-002",
+        name: "ClassicSetOptionsAuthority",
+        short_description: "SetOptions mutates master weight, thresholds, or signers",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-003",
+        name: "ClassicSetOptionsFlags",
+        short_description: "SetOptions mutates account authorization flags",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-004",
+        name: "ClassicChangeTrustLimit",
+        short_description: "ChangeTrust uses maximum representable limit or exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-005",
+        name: "ClassicClawback",
+        short_description: "Clawback or ClawbackClaimableBalance operation present",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-006",
+        name: "ClassicFeeCeiling",
+        short_description: "Transaction or FeeBump outer fee exceeds configured stroop ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-007",
+        name: "ClassicTimeBounds",
+        short_description: "Missing TimeBounds, open-ended max_time, or excessive validity window",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-001",
+        name: "SorobanSubInvocation",
+        short_description:
+            "Nested Soroban sub-invocation depth exceeded or disallowed sub-contract called",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-002",
+        name: "SorobanContractPolicy",
+        short_description: "Disallowed Soroban contract ID or function name invoked",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-003",
+        name: "SorobanAuthExpiration",
+        short_description: "SorobanAuthorizationEntry expiration ledger missing or excessive",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-004",
+        name: "SorobanDeployment",
+        short_description: "Contract deployment or Wasm upload host function present",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-005",
+        name: "SorobanFootprintWrite",
+        short_description:
+            "Footprint read-write set touches disallowed ledger keys or contract instance/code",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CAP84-001",
+        name: "Cap84MuxedContract",
+        short_description: "CAP-84 muxed contract address (W...) present",
+        default_level: "warning",
+    },
+    SarifRuleDef {
+        id: "SC-CAP85-001",
+        name: "Cap85ExternalExecutable",
+        short_description: "CAP-85 externally managed executable reference unresolved offline",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-POLICY-001",
+        name: "PolicyNetworkPinMismatch",
+        short_description: "Declared network_id does not match policy expected_network_id",
+        default_level: "error",
+    },
+];
+
+/// Render a deterministic SARIF 2.1.0 document with a trailing newline.
+pub fn render_sarif(report: &Report, input_uri: &str) -> Result<String, ReportError> {
+    let artifact_uri = if input_uri == "-" || input_uri.is_empty() {
+        "stdin"
+    } else {
+        input_uri
+    };
+
+    let rules: Vec<Value> = SARIF_RULES
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "shortDescription": { "text": r.short_description },
+                "defaultConfiguration": { "level": r.default_level }
+            })
+        })
+        .collect();
+
+    let results: Vec<Value> = report
+        .findings
+        .iter()
+        .filter(|f| matches!(f.status, RuleStatus::Fail | RuleStatus::Indeterminate))
+        .map(|f| {
+            let level = match f.severity {
+                Severity::Block => "error",
+                Severity::Warn => "warning",
+                Severity::Info => "note",
+            };
+            json!({
+                "ruleId": f.rule_id,
+                "level": level,
+                "message": { "text": f.message },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": artifact_uri }
+                        },
+                        "logicalLocations": [
+                            {
+                                "fullyQualifiedName": f.xdr_path,
+                                "kind": "xdr_path"
+                            }
+                        ]
+                    }
+                ],
+                "properties": {
+                    "status": f.status,
+                    "evidence_class": f.evidence_class,
+                    "actual_value": f.actual_value,
+                    "expected_value": f.expected_value,
+                    "unresolved_reason": f.unresolved_reason
+                }
+            })
+        })
+        .collect();
+
+    let sarif = json!({
+        "$schema": SARIF_SCHEMA_URL,
+        "version": SARIF_VERSION,
+        "runs": [
+            {
+                "tool": {
+                    "driver": {
+                        "name": TOOL_NAME,
+                        "version": report.tool_version,
+                        "informationUri": TOOL_INFO_URI,
+                        "rules": rules
+                    }
+                },
+                "results": results
+            }
+        ]
+    });
+
+    let mut s = serde_json::to_string_pretty(&sarif)?;
+    s.push('\n');
+    Ok(s)
+}
