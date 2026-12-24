@@ -67,7 +67,8 @@ jobs:
           import json
           with open("signcheck-v0.1.0-sbom.cdx.json") as f:
               bom = json.load(f)
-          assert bom.get("bomFormat") == "CycloneDX", f"unexpected bomFormat: {bom.get(\"bomFormat\")}"
+          fmt = bom.get("bomFormat")
+          assert fmt == "CycloneDX", f"unexpected bomFormat: {fmt}"
           print("SBOM_VALIDATED components=", len(bom.get("components", [])))
           '
 
