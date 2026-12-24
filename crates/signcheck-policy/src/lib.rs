@@ -1,0 +1,15 @@
+pub mod error;
+pub mod eval;
+pub mod schema;
+
+pub use error::{EvalError, PolicyError};
+pub use eval::{
+    compute_verdict, evaluate, EvalOptions, Finding, PolicyEvaluation, RuleResult, RuleStatus,
+    Verdict,
+};
+pub use schema::{
+    AuthExpirationRuleConfig, Cap84RuleConfig, ChangeTrustRuleConfig, ContractFunctionAllow,
+    FootprintWriteRuleConfig, IndeterminateAction, MaxFeeRuleConfig, Policy, PolicyFile,
+    PolicyNetworkAlias, RulesConfig, Severity, SimpleRuleConfig, SorobanContractsRuleConfig,
+    SubInvocationRuleConfig, TimeBoundsRuleConfig, MAX_POLICY_FILE_BYTES, SUPPORTED_SCHEMA_VERSION,
+};
