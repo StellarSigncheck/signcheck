@@ -57,21 +57,59 @@ Inspect an XDR payload offline (Level A, network-independent):
 ./target/release/stellar-signcheck inspect path/to/tx.xdr.b64 --format human
 ```
 
+Example observed output on a minimal synthetic V1 envelope:
+
+```text
+StellarSigncheck v0.1.0 (offline)
+Verdict      : INSPECT_ONLY
+Analysis mode: offline
+Network      : none (Level A network-independent)
+Payload type : transaction_envelope
+Envelope     : tx_v1
+Tx hash      : not_evaluated
+Signatures   : 0 present (presence does not prove validity or threshold satisfaction offline)
+Source       : GAAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQDZ7H
+Fee (stroops): 100
+Preconditions: none (min_time=None, max_time=None)
+Operations   : 0
+Unresolved   : 1
+  - [signature_threshold_verification] Account signers, weights, and thresholds cannot be verified offline from XDR alone (envelope.signatures)
+Note         : Soroban authorization trees record authorized intent only and are not complete execution traces.
+```
+
 Validate a TOML v1 policy file:
 
 ```bash
-./target/release/stellar-signcheck policy validate path/to/policy.toml
+./target/release/stellar-signcheck policy validate fuzz/corpus/fuzz_policy_toml/seed_valid.toml
+# Policy valid : true
+# Schema       : 1
+# SHA-256      : 613f0f4656af4e326a079d93ee703208e1832fb751bdb1f0c67d164f6758e1f9
+# Network pin  : cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472
+# Rules        : 3 configured
 ```
 
-Gate an XDR payload against a policy and emit SARIF 2.1.0:
+Gate an XDR payload against a policy (Level B, network-aware):
 
 ```bash
 ./target/release/stellar-signcheck check path/to/tx.xdr.b64 \
-  --policy path/to/policy.toml \
+  --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml \
   --network testnet \
-  --format sarif \
-  --out report.sarif
+  --format human
 ```
+
+Example observed output (`exit 0`, `PASS`):
+
+```text
+StellarSigncheck v0.1.0 (offline)
+Verdict      : PASS
+Analysis mode: offline
+Network      : testnet (cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472)
+Payload type : transaction_envelope
+Envelope     : tx_v1
+Tx hash      : 3a4cb4668184e250946e1fab5f75afe4e9dacc1b44a460a646ee39640ecd3bd9
+```
+
+To emit SARIF 2.1.0 for CI code scanning, pass `--format sarif --out report.sarif`.
 
 ## Exit Codes
 
