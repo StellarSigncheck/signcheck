@@ -8,11 +8,12 @@ use stellar_strkey::{Contract, Strkey};
 use stellar_xdr::{
     AccountId, AlphaNum4, AssetCode4, ChangeTrustAsset, ChangeTrustOp, ContractExecutable,
     ContractExecutableExternalRef, ContractId, ContractIdPreimage, ContractIdPreimageFromAddress,
-    CreateContractArgs, Hash, InvokeContractArgs, Limits, Memo, MuxedAccount, MuxedContract, Operation, OperationBody, Preconditions, PublicKey, ScAddress,
-    ScString, ScSymbol, ScVal, SequenceNumber, SetOptionsOp, Signer, SignerKey,
-    SorobanAddressCredentials, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, Transaction, TransactionEnvelope,
-    TransactionExt, TransactionV1Envelope, Uint256, VecM, WriteXdr,
+    CreateContractArgs, Hash, InvokeContractArgs, Limits, Memo, MuxedAccount, MuxedContract,
+    Operation, OperationBody, Preconditions, PublicKey, ScAddress, ScString, ScSymbol, ScVal,
+    SequenceNumber, SetOptionsOp, Signer, SignerKey, SorobanAddressCredentials,
+    SorobanAuthorizationEntry, SorobanAuthorizedFunction, SorobanAuthorizedInvocation,
+    SorobanCredentials, Transaction, TransactionEnvelope, TransactionExt, TransactionV1Envelope,
+    Uint256, VecM, WriteXdr,
 };
 
 fn sample_account_id(seed: u8) -> AccountId {
