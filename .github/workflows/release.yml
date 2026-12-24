@@ -96,7 +96,8 @@ jobs:
         run: |
           cargo install cargo-cyclonedx --locked
           cargo cyclonedx --manifest-path crates/signcheck-cli/Cargo.toml --format json --spec-version 1.5 --override-filename sbom
-          mv crates/signcheck-cli/sbom.cdx.json "release-assets/stellar-signcheck-${TAG}-sbom.cdx.json"
+          SBOM_FILE=$(find crates/signcheck-cli . -maxdepth 2 -name 'sbom*.json' | head -n1)
+          mv "$SBOM_FILE" "release-assets/stellar-signcheck-${TAG}-sbom.cdx.json"
 
       - name: Upload final release bundle
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

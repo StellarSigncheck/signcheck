@@ -61,7 +61,8 @@ jobs:
       - name: Generate and validate CycloneDX JSON SBOM
         run: |
           cargo cyclonedx --manifest-path crates/signcheck-cli/Cargo.toml --format json --spec-version 1.5 --override-filename sbom
-          mv crates/signcheck-cli/sbom.cdx.json signcheck-v0.1.0-sbom.cdx.json
+          SBOM_FILE=$(find crates/signcheck-cli . -maxdepth 2 -name 'sbom*.json' | head -n1)
+          mv "$SBOM_FILE" signcheck-v0.1.0-sbom.cdx.json
           python3 -c '
           import json
           with open("signcheck-v0.1.0-sbom.cdx.json") as f:
