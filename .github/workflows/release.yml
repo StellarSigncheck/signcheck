@@ -36,7 +36,7 @@ jobs:
             native: false
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -54,6 +54,7 @@ jobs:
         env:
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag || 'v0.1.0-dryrun' }}
         run: |
+          set -euo pipefail
           PKG="stellar-signcheck-${TAG}-${{ matrix.target }}"
           mkdir -p "dist/${PKG}"
           cp "target/${{ matrix.target }}/release/stellar-signcheck" "dist/${PKG}/"
@@ -61,7 +62,7 @@ jobs:
           tar -C dist -czf "dist/${PKG}.tar.gz" "${PKG}"
 
       - name: Upload target tarball
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-${{ matrix.target }}
           path: dist/*.tar.gz
@@ -72,13 +73,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Download all target tarballs
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-*
           path: release-assets
@@ -86,21 +87,32 @@ jobs:
 
       - name: Generate and verify SHA256SUMS
         run: |
+          set -euo pipefail
           cd release-assets
           sha256sum *.tar.gz > SHA256SUMS
           sha256sum -c SHA256SUMS
 
-      - name: Generate CycloneDX SBOM
+      - name: Generate and validate CycloneDX SBOM
         env:
           TAG: ${{ startsWith(github.ref, 'refs/tags/v') && github.ref_name || inputs.tag || 'v0.1.0-dryrun' }}
         run: |
-          cargo install cargo-cyclonedx --locked
+          set -euo pipefail
+          cargo install cargo-cyclonedx --version 0.5.10 --locked
           cargo cyclonedx --manifest-path crates/signcheck-cli/Cargo.toml --format json --spec-version 1.5 --override-filename sbom
           SBOM_FILE=$(find crates/signcheck-cli . -maxdepth 2 -name 'sbom*.json' | head -n1)
-          mv "$SBOM_FILE" "release-assets/stellar-signcheck-${TAG}-sbom.cdx.json"
+          test -n "$SBOM_FILE"
+          OUT_SBOM="release-assets/stellar-signcheck-${TAG}-sbom.cdx.json"
+          mv "$SBOM_FILE" "$OUT_SBOM"
+          python3 -c '
+          import json, os
+          with open(os.environ["OUT_SBOM"]) as f:
+              bom = json.load(f)
+          fmt = bom.get("bomFormat")
+          assert fmt == "CycloneDX", f"unexpected bomFormat: {fmt}"
+          ' OUT_SBOM="$OUT_SBOM"
 
       - name: Upload final release bundle
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-bundle
           path: release-assets/*
@@ -114,7 +126,7 @@ jobs:
       contents: write
     steps:
       - name: Download final release bundle
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: release-bundle
           path: release-assets
