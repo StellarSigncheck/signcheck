@@ -1034,7 +1034,11 @@ fn format_ledger_key(key: &LedgerKey) -> String {
                 ScAddress::Contract(c) => strkey_to_string(Strkey::Contract(Contract(c.0 .0))),
                 other => format!("{other:?}"),
             };
-            format!("contract_data:{contract}:{:?}", cd.durability)
+            if matches!(cd.key, ScVal::LedgerKeyContractInstance) {
+                format!("contract_instance:{contract}:{:?}", cd.durability)
+            } else {
+                format!("contract_data:{contract}:{:?}", cd.durability)
+            }
         }
         LedgerKey::ContractCode(cc) => format!("contract_code:{}", hex::encode(cc.hash.0)),
         other => format!("{:?}", other.discriminant()).to_lowercase(),

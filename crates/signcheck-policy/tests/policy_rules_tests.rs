@@ -1,0 +1,521 @@
+use signcheck_policy::{
+    evaluate, EvalError, EvalOptions, Policy, PolicyError, RuleStatus, Verdict,
+};
+use signcheck_xdr::{inspect_bytes, InputFormat, NetworkAlias, NetworkContext, PayloadType};
+use stellar_strkey::{Contract, Strkey};
+use stellar_xdr::{
+    AccountId, AlphaNum4, Asset, AssetCode4, ChangeTrustAsset, ChangeTrustOp, ClawbackOp,
+    ContractDataDurability, ContractExecutable, ContractExecutableExternalRef, ContractId,
+    ContractIdPreimage, ContractIdPreimageFromAddress, CreateContractArgs, FeeBumpTransaction,
+    FeeBumpTransactionEnvelope, FeeBumpTransactionExt, FeeBumpTransactionInnerTx, Hash,
+    HostFunction, InvokeContractArgs, InvokeHostFunctionOp, LedgerFootprint, LedgerKey,
+    LedgerKeyContractCode, LedgerKeyContractData, Limits, Memo, MuxedAccount, MuxedContract,
+    Operation, OperationBody, Preconditions, PublicKey, ScAddress, ScString, ScSymbol, ScVal,
+    SequenceNumber, SetOptionsOp, SorobanAddressCredentials, SorobanAuthorizationEntry,
+    SorobanAuthorizedFunction, SorobanAuthorizedInvocation, SorobanCredentials, SorobanResources,
+    SorobanTransactionData, SorobanTransactionDataExt, TimeBounds, TimePoint, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV1Envelope, Uint256, VecM, WriteXdr,
+};
+
+fn sample_account_id(seed: u8) -> AccountId {
+    AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([seed; 32])))
+}
+
+fn sample_muxed(seed: u8) -> MuxedAccount {
+    MuxedAccount::Ed25519(Uint256([seed; 32]))
+}
+
+fn contract_strkey(seed: u8) -> String {
+    Strkey::Contract(Contract([seed; 32]))
+        .to_string()
+        .as_str()
+        .to_owned()
+}
+
+fn inspect_env(env: &TransactionEnvelope, net: &NetworkContext) -> signcheck_xdr::InspectionReport {
+    let bytes = env.to_xdr(Limits::none()).unwrap();
+    inspect_bytes(
+        &bytes,
+        InputFormat::Binary,
+        PayloadType::Envelope,
+        net,
+        "0.1.0",
+    )
+    .unwrap()
+}
+
+fn build_tx(
+    ops: Vec<Operation>,
+    fee: u32,
+    cond: Preconditions,
+    ext: TransactionExt,
+) -> TransactionEnvelope {
+    TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: Transaction {
+            source_account: sample_muxed(1),
+            fee,
+            seq_num: SequenceNumber(10),
+            cond,
+            memo: Memo::None,
+            operations: ops.try_into().unwrap(),
+            ext,
+        },
+        signatures: VecM::default(),
+    })
+}
+
+#[test]
+fn strict_toml_parser_rejects_unknown_fields_bad_schema_bad_strkey_and_network_conflict() {
+    // Unknown top-level field
+    let err = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+unexpected_key = true
+"#,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::TomlParse(_)));
+    assert_eq!(err.exit_code(), 3);
+
+    // Unsupported schema_version
+    let err = Policy::from_toml_str(r#"schema_version = "2""#).unwrap_err();
+    assert!(matches!(err, PolicyError::UnsupportedSchemaVersion { .. }));
+    assert_eq!(err.exit_code(), 3);
+
+    // Invalid strkey
+    let err = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.soroban_contracts]
+denylist = ["NOT_A_STRKEY"]
+"#,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::InvalidStrkey { .. }));
+
+    // Conflicting expected_network + expected_network_id
+    let err = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+expected_network = "mainnet"
+expected_network_id = "0000000000000000000000000000000000000000000000000000000000000000"
+"#,
+    )
+    .unwrap_err();
+    assert!(matches!(err, PolicyError::ConflictingNetworkPin { .. }));
+    assert_eq!(err.exit_code(), 3);
+}
+
+#[test]
+fn sc_policy_001_network_pin_missing_context_and_mismatch() {
+    let policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+expected_network = "mainnet"
+"#,
+    )
+    .unwrap();
+    let env = build_tx(vec![], 100, Preconditions::None, TransactionExt::V0);
+
+    // Missing network context -> EvalError::MissingRequiredNetworkContext (exit 3)
+    let report_none = inspect_env(&env, &NetworkContext::none());
+    let err = evaluate(&policy, &report_none, EvalOptions::default()).unwrap_err();
+    assert!(matches!(
+        err,
+        EvalError::MissingRequiredNetworkContext { .. }
+    ));
+    assert_eq!(err.exit_code(), 3);
+
+    // Mismatched network (testnet vs mainnet) -> SC-POLICY-001 Fail -> BLOCK
+    let testnet = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
+    let report_test = inspect_env(&env, &testnet);
+    let eval = evaluate(&policy, &report_test, EvalOptions::default()).unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    assert!(eval.findings.iter().any(|f| f.rule_id == "SC-POLICY-001"));
+
+    // Matching network (mainnet) -> PASS
+    let mainnet = NetworkContext::resolve(Some(NetworkAlias::Mainnet), None).unwrap();
+    let report_main = inspect_env(&env, &mainnet);
+    let eval = evaluate(&policy, &report_main, EvalOptions::default()).unwrap();
+    assert_eq!(eval.verdict, Verdict::Pass);
+}
+
+#[test]
+fn sc_classic_001_through_007_rules() {
+    let policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.classic_account_merge]
+severity = "block"
+[rules.classic_set_options_signers]
+severity = "block"
+[rules.classic_set_options_flags]
+severity = "block"
+[rules.classic_change_trust]
+severity = "block"
+disallow_max_limit = true
+max_limit_stroops = 1000000
+[rules.classic_clawback]
+severity = "block"
+[rules.classic_max_fee]
+severity = "block"
+max_fee_stroops = 1000
+[rules.classic_time_bounds]
+severity = "block"
+require_time_bounds = true
+disallow_open_max_time = true
+max_validity_window_secs = 3600
+"#,
+    )
+    .unwrap();
+
+    // Clean passing tx
+    let clean = build_tx(
+        vec![],
+        500,
+        Preconditions::Time(TimeBounds {
+            min_time: TimePoint(1000),
+            max_time: TimePoint(2000),
+        }),
+        TransactionExt::V0,
+    );
+    let eval = evaluate(
+        &policy,
+        &inspect_env(&clean, &NetworkContext::none()),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Pass);
+
+    // Violating all 7 classic rules
+    let bad = build_tx(
+        vec![
+            Operation {
+                source_account: None,
+                body: OperationBody::AccountMerge(sample_muxed(2)),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::SetOptions(SetOptionsOp {
+                    inflation_dest: None,
+                    clear_flags: None,
+                    set_flags: Some(1),
+                    master_weight: Some(0),
+                    low_threshold: None,
+                    med_threshold: None,
+                    high_threshold: None,
+                    home_domain: None,
+                    signer: None,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::ChangeTrust(ChangeTrustOp {
+                    line: ChangeTrustAsset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(*b"USDC"),
+                        issuer: sample_account_id(3),
+                    }),
+                    limit: i64::MAX,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::Clawback(ClawbackOp {
+                    asset: Asset::CreditAlphanum4(AlphaNum4 {
+                        asset_code: AssetCode4(*b"USDC"),
+                        issuer: sample_account_id(3),
+                    }),
+                    from: sample_muxed(4),
+                    amount: 100,
+                }),
+            },
+        ],
+        5000,
+        Preconditions::None,
+        TransactionExt::V0,
+    );
+    let eval = evaluate(
+        &policy,
+        &inspect_env(&bad, &NetworkContext::none()),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    for rule_id in [
+        "SC-CLASSIC-001",
+        "SC-CLASSIC-002",
+        "SC-CLASSIC-003",
+        "SC-CLASSIC-004",
+        "SC-CLASSIC-005",
+        "SC-CLASSIC-006",
+        "SC-CLASSIC-007",
+    ] {
+        assert!(
+            eval.findings.iter().any(|f| f.rule_id == rule_id),
+            "expected finding for {rule_id}"
+        );
+    }
+
+    // FeeBump passing inner fee (500 <= 1000) but failing outer fee (5000 > 1000)
+    let fb = TransactionEnvelope::TxFeeBump(FeeBumpTransactionEnvelope {
+        tx: FeeBumpTransaction {
+            fee_source: sample_muxed(9),
+            fee: 5000,
+            inner_tx: FeeBumpTransactionInnerTx::Tx(TransactionV1Envelope {
+                tx: Transaction {
+                    source_account: sample_muxed(1),
+                    fee: 500,
+                    seq_num: SequenceNumber(1),
+                    cond: Preconditions::Time(TimeBounds {
+                        min_time: TimePoint(1000),
+                        max_time: TimePoint(2000),
+                    }),
+                    memo: Memo::None,
+                    operations: VecM::default(),
+                    ext: TransactionExt::V0,
+                },
+                signatures: VecM::default(),
+            }),
+            ext: FeeBumpTransactionExt::V0,
+        },
+        signatures: VecM::default(),
+    });
+    let eval = evaluate(
+        &policy,
+        &inspect_env(&fb, &NetworkContext::none()),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    assert!(eval
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-CLASSIC-006" && f.xdr_path == "fee_bump.fee"));
+}
+
+#[test]
+fn sc_soroban_001_through_005_and_cap84_cap85() {
+    let allowed_cid = contract_strkey(0x10);
+    let bad_sub_cid = contract_strkey(0x20);
+
+    let policy = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_sub_invocations]
+severity = "block"
+max_depth = 2
+disallowed_sub_contracts = ["{bad_sub_cid}"]
+[rules.soroban_contracts]
+severity = "block"
+[[rules.soroban_contracts.allowlist]]
+contract_id = "{allowed_cid}"
+functions = ["transfer"]
+[rules.soroban_auth_expiration]
+severity = "block"
+max_relative_ledgers = 100
+[rules.soroban_deployments]
+severity = "block"
+[rules.soroban_footprint_writes]
+severity = "block"
+disallow_contract_instance_writes = true
+disallow_contract_code_writes = true
+[rules.cap84_muxed_contracts]
+severity = "block"
+[rules.cap85_external_executables]
+severity = "block"
+"#
+    ))
+    .unwrap();
+
+    // Build 3-level nested invocation with disallowed sub-contract, CAP-84 W..., CAP-85 ExternalRef, and instance write
+    let level3 = SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::CreateContractHostFn(CreateContractArgs {
+            contract_id_preimage: ContractIdPreimage::Address(ContractIdPreimageFromAddress {
+                address: ScAddress::Account(sample_account_id(5)),
+                salt: Uint256([0x22; 32]),
+            }),
+            executable: ContractExecutable::ExternalRef(ContractExecutableExternalRef {
+                executable_owner: ScAddress::Contract(ContractId(Hash([0x33; 32]))),
+                tag: ScString(b"ext-v1".to_vec().try_into().unwrap()),
+            }),
+        }),
+        sub_invocations: VecM::default(),
+    };
+    let level2 = SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+            contract_address: ScAddress::Contract(ContractId(Hash([0x20; 32]))),
+            function_name: ScSymbol(b"drain".to_vec().try_into().unwrap()),
+            args: VecM::default(),
+        }),
+        sub_invocations: vec![level3].try_into().unwrap(),
+    };
+    let level1 = SorobanAuthorizedInvocation {
+        function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+            contract_address: ScAddress::Contract(ContractId(Hash([0x10; 32]))),
+            function_name: ScSymbol(b"transfer".to_vec().try_into().unwrap()),
+            args: vec![ScVal::Address(ScAddress::MuxedContract(MuxedContract {
+                id: 42,
+                contract_id: ContractId(Hash([0x10; 32])),
+            }))]
+            .try_into()
+            .unwrap(),
+        }),
+        sub_invocations: vec![level2].try_into().unwrap(),
+    };
+
+    let auth_entry = SorobanAuthorizationEntry {
+        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+            address: ScAddress::Account(sample_account_id(6)),
+            nonce: 1,
+            signature_expiration_ledger: 5000,
+            signature: ScVal::Void,
+        }),
+        root_invocation: level1,
+    };
+
+    let op = Operation {
+        source_account: None,
+        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+            host_function: HostFunction::InvokeContract(InvokeContractArgs {
+                contract_address: ScAddress::Contract(ContractId(Hash([0x10; 32]))),
+                function_name: ScSymbol(b"transfer".to_vec().try_into().unwrap()),
+                args: VecM::default(),
+            }),
+            auth: vec![auth_entry].try_into().unwrap(),
+        }),
+    };
+
+    let soroban_data = SorobanTransactionData {
+        ext: SorobanTransactionDataExt::V0,
+        resources: SorobanResources {
+            footprint: LedgerFootprint {
+                read_only: VecM::default(),
+                read_write: vec![
+                    LedgerKey::ContractData(LedgerKeyContractData {
+                        contract: ScAddress::Contract(ContractId(Hash([0x10; 32]))),
+                        key: ScVal::LedgerKeyContractInstance,
+                        durability: ContractDataDurability::Persistent,
+                    }),
+                    LedgerKey::ContractCode(LedgerKeyContractCode {
+                        hash: Hash([0x99; 32]),
+                    }),
+                ]
+                .try_into()
+                .unwrap(),
+            },
+            instructions: 1000,
+            disk_read_bytes: 0,
+            write_bytes: 100,
+        },
+        resource_fee: 100,
+    };
+
+    let env = build_tx(
+        vec![op],
+        100,
+        Preconditions::None,
+        TransactionExt::V1(soroban_data),
+    );
+    let report = inspect_env(&env, &NetworkContext::none());
+
+    // Without reference_ledger: SC-SOROBAN-003 is Indeterminate, SC-CAP85-001 is Indeterminate
+    let eval = evaluate(&policy, &report, EvalOptions::default()).unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    for rule_id in [
+        "SC-SOROBAN-001",
+        "SC-SOROBAN-002",
+        "SC-SOROBAN-003",
+        "SC-SOROBAN-004",
+        "SC-SOROBAN-005",
+        "SC-CAP84-001",
+        "SC-CAP85-001",
+    ] {
+        assert!(
+            eval.findings.iter().any(|f| f.rule_id == rule_id),
+            "expected finding for {rule_id}"
+        );
+    }
+    assert!(eval
+        .rule_results
+        .iter()
+        .any(|r| r.rule_id == "SC-SOROBAN-003" && r.status == RuleStatus::Indeterminate));
+    assert!(eval
+        .rule_results
+        .iter()
+        .any(|r| r.rule_id == "SC-CAP85-001" && r.status == RuleStatus::Indeterminate));
+    assert!(eval
+        .unresolved_items
+        .iter()
+        .any(|u| u.kind == "cap85_external_executable"));
+}
+
+#[test]
+fn fail_on_warn_promotes_warn_but_leaves_info_as_pass() {
+    let warn_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.classic_account_merge]
+severity = "warn"
+"#,
+    )
+    .unwrap();
+    let info_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.classic_account_merge]
+severity = "info"
+"#,
+    )
+    .unwrap();
+
+    let env = build_tx(
+        vec![Operation {
+            source_account: None,
+            body: OperationBody::AccountMerge(sample_muxed(2)),
+        }],
+        100,
+        Preconditions::None,
+        TransactionExt::V0,
+    );
+    let report = inspect_env(&env, &NetworkContext::none());
+
+    assert_eq!(
+        evaluate(
+            &warn_policy,
+            &report,
+            EvalOptions {
+                fail_on_warn: false,
+                reference_ledger: None
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        evaluate(
+            &warn_policy,
+            &report,
+            EvalOptions {
+                fail_on_warn: true,
+                reference_ledger: None
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Block
+    );
+    assert_eq!(
+        evaluate(
+            &info_policy,
+            &report,
+            EvalOptions {
+                fail_on_warn: true,
+                reference_ledger: None
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Pass
+    );
+}

@@ -1,0 +1,466 @@
+use std::fs::File;
+use std::io::Read;
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use signcheck_xdr::{derive_network_id, NetworkAlias};
+use stellar_strkey::Strkey;
+
+use crate::error::PolicyError;
+
+/// Hard pre-allocation file read ceiling for policy files (256 KiB).
+pub const MAX_POLICY_FILE_BYTES: usize = 262_144;
+pub const SUPPORTED_SCHEMA_VERSION: &str = "1";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Severity {
+    Block,
+    Warn,
+    Info,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum IndeterminateAction {
+    Block,
+    Warn,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PolicyNetworkAlias {
+    Mainnet,
+    Testnet,
+    Futurenet,
+}
+
+impl PolicyNetworkAlias {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Mainnet => "mainnet",
+            Self::Testnet => "testnet",
+            Self::Futurenet => "futurenet",
+        }
+    }
+
+    pub fn to_network_alias(self) -> NetworkAlias {
+        match self {
+            Self::Mainnet => NetworkAlias::Mainnet,
+            Self::Testnet => NetworkAlias::Testnet,
+            Self::Futurenet => NetworkAlias::Futurenet,
+        }
+    }
+
+    pub fn derived_network_id_hex(self) -> String {
+        hex::encode(derive_network_id(
+            self.to_network_alias().canonical_passphrase(),
+        ))
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_block_severity() -> Severity {
+    Severity::Block
+}
+
+fn default_warn_severity() -> Severity {
+    Severity::Warn
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyFile {
+    pub schema_version: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub description: Option<String>,
+    #[serde(default)]
+    pub expected_network: Option<PolicyNetworkAlias>,
+    #[serde(default)]
+    pub expected_network_id: Option<String>,
+    #[serde(default)]
+    pub rules: RulesConfig,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RulesConfig {
+    /// SC-CLASSIC-001: AccountMerge operation present.
+    #[serde(default)]
+    pub classic_account_merge: Option<SimpleRuleConfig>,
+    /// SC-CLASSIC-002: SetOptions mutates master weight, thresholds, or signers.
+    #[serde(default)]
+    pub classic_set_options_signers: Option<SimpleRuleConfig>,
+    /// SC-CLASSIC-003: SetOptions mutates account authorization flags.
+    #[serde(default)]
+    pub classic_set_options_flags: Option<SimpleRuleConfig>,
+    /// SC-CLASSIC-004: ChangeTrust uses i64::MAX or exceeds ceiling.
+    #[serde(default)]
+    pub classic_change_trust: Option<ChangeTrustRuleConfig>,
+    /// SC-CLASSIC-005: Clawback or ClawbackClaimableBalance present.
+    #[serde(default)]
+    pub classic_clawback: Option<SimpleRuleConfig>,
+    /// SC-CLASSIC-006: Fee exceeds configured stroop ceiling.
+    #[serde(default)]
+    pub classic_max_fee: Option<MaxFeeRuleConfig>,
+    /// SC-CLASSIC-007: Missing TimeBounds or excessive validity window.
+    #[serde(default)]
+    pub classic_time_bounds: Option<TimeBoundsRuleConfig>,
+    /// SC-SOROBAN-001: Nested sub-invocation depth or disallowed sub-contract.
+    #[serde(default)]
+    pub soroban_sub_invocations: Option<SubInvocationRuleConfig>,
+    /// SC-SOROBAN-002: Disallowed contract ID or (contract_id, function_name).
+    #[serde(default)]
+    pub soroban_contracts: Option<SorobanContractsRuleConfig>,
+    /// SC-SOROBAN-003: SorobanAuthorizationEntry expiration ledger bounds.
+    #[serde(default)]
+    pub soroban_auth_expiration: Option<AuthExpirationRuleConfig>,
+    /// SC-SOROBAN-004: Contract deployment or Wasm upload.
+    #[serde(default)]
+    pub soroban_deployments: Option<SimpleRuleConfig>,
+    /// SC-SOROBAN-005: Footprint read-write set restrictions.
+    #[serde(default)]
+    pub soroban_footprint_writes: Option<FootprintWriteRuleConfig>,
+    /// SC-CAP84-001: Muxed contract address (W...) present.
+    #[serde(default)]
+    pub cap84_muxed_contracts: Option<Cap84RuleConfig>,
+    /// SC-CAP85-001: Externally managed executable reference (owner + tag).
+    #[serde(default)]
+    pub cap85_external_executables: Option<SimpleRuleConfig>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SimpleRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+}
+
+impl SimpleRuleConfig {
+    pub fn effective_indeterminate_action(&self) -> IndeterminateAction {
+        self.on_indeterminate.unwrap_or(match self.severity {
+            Severity::Block => IndeterminateAction::Block,
+            Severity::Warn | Severity::Info => IndeterminateAction::Warn,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChangeTrustRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default = "default_true")]
+    pub disallow_max_limit: bool,
+    #[serde(default)]
+    pub max_limit_stroops: Option<i64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaxFeeRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    pub max_fee_stroops: i64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeBoundsRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default = "default_true")]
+    pub require_time_bounds: bool,
+    #[serde(default = "default_true")]
+    pub disallow_open_max_time: bool,
+    #[serde(default)]
+    pub max_validity_window_secs: Option<u64>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SubInvocationRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default)]
+    pub max_depth: Option<usize>,
+    #[serde(default)]
+    pub disallowed_sub_contracts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractFunctionAllow {
+    pub contract_id: String,
+    #[serde(default)]
+    pub functions: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SorobanContractsRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    /// If non-empty, fail-closed allowlist of contract IDs (C...) or (contract_id, functions).
+    #[serde(default)]
+    pub allowlist: Vec<ContractFunctionAllow>,
+    /// Denylist of contract IDs (C...).
+    #[serde(default)]
+    pub denylist: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AuthExpirationRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default)]
+    pub max_expiration_ledger: Option<u32>,
+    #[serde(default)]
+    pub max_relative_ledgers: Option<u32>,
+}
+
+impl AuthExpirationRuleConfig {
+    pub fn effective_indeterminate_action(&self) -> IndeterminateAction {
+        self.on_indeterminate.unwrap_or(match self.severity {
+            Severity::Block => IndeterminateAction::Block,
+            Severity::Warn | Severity::Info => IndeterminateAction::Warn,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FootprintWriteRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default)]
+    pub disallow_contract_instance_writes: bool,
+    #[serde(default)]
+    pub disallow_contract_code_writes: bool,
+    #[serde(default)]
+    pub disallowed_key_prefixes: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cap84RuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_warn_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    /// Optional allowlist of underlying C... contract IDs permitted to appear as W... muxed addresses.
+    #[serde(default)]
+    pub allow_underlying_contracts: Vec<String>,
+}
+
+/// Validated, immutable policy ready for deterministic evaluation.
+#[derive(Debug, Clone)]
+pub struct Policy {
+    pub schema_version: String,
+    pub policy_sha256: String,
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub expected_network_alias: Option<PolicyNetworkAlias>,
+    /// Authoritative 64-char lowercase hex network ID derived from `expected_network` and/or `expected_network_id`.
+    pub expected_network_id: Option<String>,
+    pub rules: RulesConfig,
+}
+
+impl Policy {
+    /// Load and validate a `policy.toml` file from disk with a strict 256 KiB read ceiling.
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self, PolicyError> {
+        let mut file = File::open(path)?;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = file.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            if buf.len().saturating_add(n) > MAX_POLICY_FILE_BYTES {
+                return Err(PolicyError::FileTooLarge {
+                    limit: MAX_POLICY_FILE_BYTES,
+                });
+            }
+            buf.extend_from_slice(&chunk[..n]);
+        }
+        let text = String::from_utf8(buf).map_err(|e| PolicyError::InvalidValue {
+            field: "policy_file".to_string(),
+            detail: format!("policy file is not valid UTF-8: {e}"),
+        })?;
+        Self::from_toml_str(&text)
+    }
+
+    /// Parse and validate a `policy.toml` v1 string.
+    pub fn from_toml_str(raw: &str) -> Result<Self, PolicyError> {
+        if raw.len() > MAX_POLICY_FILE_BYTES {
+            return Err(PolicyError::FileTooLarge {
+                limit: MAX_POLICY_FILE_BYTES,
+            });
+        }
+        let policy_sha256 = hex::encode(Sha256::digest(raw.as_bytes()));
+        let parsed: PolicyFile = toml::from_str(raw)?;
+
+        if parsed.schema_version != SUPPORTED_SCHEMA_VERSION {
+            return Err(PolicyError::UnsupportedSchemaVersion {
+                found: parsed.schema_version,
+            });
+        }
+
+        // Validate network pin
+        let resolved_network_id = match (&parsed.expected_network, &parsed.expected_network_id) {
+            (None, None) => None,
+            (Some(alias), None) => Some(alias.derived_network_id_hex()),
+            (None, Some(id)) => {
+                validate_network_id_hex(id)?;
+                Some(id.clone())
+            }
+            (Some(alias), Some(id)) => {
+                validate_network_id_hex(id)?;
+                let derived = alias.derived_network_id_hex();
+                if id != &derived {
+                    return Err(PolicyError::ConflictingNetworkPin {
+                        alias: alias.as_str().to_string(),
+                        network_id: id.clone(),
+                    });
+                }
+                Some(derived)
+            }
+        };
+
+        // Validate numeric bounds & strkeys across rules
+        validate_rules(&parsed.rules)?;
+
+        Ok(Self {
+            schema_version: parsed.schema_version,
+            policy_sha256,
+            name: parsed.name,
+            description: parsed.description,
+            expected_network_alias: parsed.expected_network,
+            expected_network_id: resolved_network_id,
+            rules: parsed.rules,
+        })
+    }
+}
+
+fn validate_network_id_hex(id: &str) -> Result<(), PolicyError> {
+    let valid = id.len() == 64
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !valid {
+        return Err(PolicyError::InvalidNetworkId {
+            value: id.to_string(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_strkey(field: &str, value: &str) -> Result<(), PolicyError> {
+    Strkey::from_string(value).map_err(|_| PolicyError::InvalidStrkey {
+        field: field.to_string(),
+        value: value.to_string(),
+    })?;
+    Ok(())
+}
+
+fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
+    if let Some(ct) = &rules.classic_change_trust {
+        if let Some(limit) = ct.max_limit_stroops {
+            if limit < 0 {
+                return Err(PolicyError::InvalidValue {
+                    field: "rules.classic_change_trust.max_limit_stroops".to_string(),
+                    detail: "must be non-negative".to_string(),
+                });
+            }
+        }
+    }
+
+    if let Some(fee) = &rules.classic_max_fee {
+        if fee.max_fee_stroops < 0 {
+            return Err(PolicyError::InvalidValue {
+                field: "rules.classic_max_fee.max_fee_stroops".to_string(),
+                detail: "must be non-negative".to_string(),
+            });
+        }
+    }
+
+    if let Some(sub) = &rules.soroban_sub_invocations {
+        if sub.max_depth == Some(0) {
+            return Err(PolicyError::InvalidValue {
+                field: "rules.soroban_sub_invocations.max_depth".to_string(),
+                detail: "must be >= 1".to_string(),
+            });
+        }
+        for cid in &sub.disallowed_sub_contracts {
+            validate_strkey(
+                "rules.soroban_sub_invocations.disallowed_sub_contracts",
+                cid,
+            )?;
+        }
+    }
+
+    if let Some(sc) = &rules.soroban_contracts {
+        for entry in &sc.allowlist {
+            validate_strkey(
+                "rules.soroban_contracts.allowlist.contract_id",
+                &entry.contract_id,
+            )?;
+        }
+        for cid in &sc.denylist {
+            validate_strkey("rules.soroban_contracts.denylist", cid)?;
+        }
+    }
+
+    if let Some(cap84) = &rules.cap84_muxed_contracts {
+        for cid in &cap84.allow_underlying_contracts {
+            validate_strkey(
+                "rules.cap84_muxed_contracts.allow_underlying_contracts",
+                cid,
+            )?;
+        }
+    }
+
+    Ok(())
+}

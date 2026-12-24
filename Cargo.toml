@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/signcheck-xdr",
+    "crates/signcheck-policy",
     "crates/signcheck-cli",
 ]
 
@@ -21,3 +22,4 @@ sha2 = "0.10"
 stellar-strkey = "=1.0.1"
 stellar-xdr = { version = "=30.0.0", features = ["std"] }
 thiserror = "2.0"
+toml = "0.8"
