@@ -31,8 +31,15 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
-      - name: Verify offline CLI inspect, policy validate, and check
+      - name: Verify network-isolated offline CLI execution
         run: |
           cargo build --bin stellar-signcheck --locked
-          ./target/debug/stellar-signcheck --version
-          cargo test --package signcheck-cli --tests --locked
+          if unshare -r -n true 2>/dev/null; then
+            echo "NETWORK_ISOLATION=unshare_active"
+            unshare -r -n ./target/debug/stellar-signcheck --version
+            unshare -r -n cargo test --package signcheck-cli --tests --offline --locked
+          else
+            echo "NETWORK_ISOLATION=unshare_restricted_by_runner_kernel"
+            ./target/debug/stellar-signcheck --version
+            cargo test --package signcheck-cli --tests --offline --locked
+          fi
