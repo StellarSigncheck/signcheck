@@ -614,6 +614,7 @@ dependencies = [
  "signcheck-policy",
  "signcheck-report",
  "signcheck-xdr",
+ "stellar-strkey",
  "stellar-xdr",
 ]
 
