@@ -397,12 +397,24 @@ fn validate_network_id_hex(id: &str) -> Result<(), PolicyError> {
     Ok(())
 }
 
-fn validate_strkey(field: &str, value: &str) -> Result<(), PolicyError> {
-    Strkey::from_string(value).map_err(|_| PolicyError::InvalidStrkey {
+fn validate_contract_strkey(field: &str, value: &str) -> Result<(), PolicyError> {
+    if value.starts_with('S') && value.len() == 56 {
+        return Err(PolicyError::InvalidValue {
+            field: field.to_string(),
+            detail: "secret keys (S...) are strictly forbidden in policies".to_string(),
+        });
+    }
+    let parsed = Strkey::from_string(value).map_err(|_| PolicyError::InvalidStrkey {
         field: field.to_string(),
         value: value.to_string(),
     })?;
-    Ok(())
+    match parsed {
+        Strkey::Contract(_) => Ok(()),
+        _ => Err(PolicyError::InvalidValue {
+            field: field.to_string(),
+            detail: format!("expected a C... contract strkey, got '{value}'"),
+        }),
+    }
 }
 
 fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
@@ -434,7 +446,7 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
             });
         }
         for cid in &sub.disallowed_sub_contracts {
-            validate_strkey(
+            validate_contract_strkey(
                 "rules.soroban_sub_invocations.disallowed_sub_contracts",
                 cid,
             )?;
@@ -443,19 +455,19 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
 
     if let Some(sc) = &rules.soroban_contracts {
         for entry in &sc.allowlist {
-            validate_strkey(
+            validate_contract_strkey(
                 "rules.soroban_contracts.allowlist.contract_id",
                 &entry.contract_id,
             )?;
         }
         for cid in &sc.denylist {
-            validate_strkey("rules.soroban_contracts.denylist", cid)?;
+            validate_contract_strkey("rules.soroban_contracts.denylist", cid)?;
         }
     }
 
     if let Some(cap84) = &rules.cap84_muxed_contracts {
         for cid in &cap84.allow_underlying_contracts {
-            validate_strkey(
+            validate_contract_strkey(
                 "rules.cap84_muxed_contracts.allow_underlying_contracts",
                 cid,
             )?;

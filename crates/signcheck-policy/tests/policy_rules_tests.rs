@@ -519,3 +519,116 @@ severity = "info"
         Verdict::Pass
     );
 }
+
+#[test]
+fn timebounds_open_window_inverted_expired_auth_and_strkey_variant_enforcement() {
+    // 1. SC-CLASSIC-007: max_time == 0 with disallow_open_max_time = false + max_validity_window_secs -> BLOCK
+    let tb_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.classic_time_bounds]
+severity = "block"
+require_time_bounds = true
+disallow_open_max_time = false
+max_validity_window_secs = 3600
+"#,
+    )
+    .unwrap();
+    let open_env = build_tx(
+        vec![],
+        100,
+        Preconditions::Time(TimeBounds {
+            min_time: TimePoint(1000),
+            max_time: TimePoint(0),
+        }),
+        TransactionExt::V0,
+    );
+    let eval = evaluate(
+        &tb_policy,
+        &inspect_env(&open_env, &NetworkContext::none()),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    assert!(eval.findings.iter().any(|f| f.rule_id == "SC-CLASSIC-007"));
+
+    // 2. SC-CLASSIC-007: inverted TimeBounds (max_time < min_time) -> BLOCK
+    let inverted_env = build_tx(
+        vec![],
+        100,
+        Preconditions::Time(TimeBounds {
+            min_time: TimePoint(5000),
+            max_time: TimePoint(1000),
+        }),
+        TransactionExt::V0,
+    );
+    let eval = evaluate(
+        &tb_policy,
+        &inspect_env(&inverted_env, &NetworkContext::none()),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    assert!(eval.findings.iter().any(|f| f.rule_id == "SC-CLASSIC-007"));
+
+    // 3. SC-SOROBAN-003: expired auth (exp = 100 < reference_ledger = 5000) -> BLOCK
+    let exp_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.soroban_auth_expiration]
+severity = "block"
+max_relative_ledgers = 1000
+"#,
+    )
+    .unwrap();
+    let auth = SorobanAuthorizationEntry {
+        credentials: SorobanCredentials::Address(SorobanAddressCredentials {
+            address: ScAddress::Account(sample_account_id(1)),
+            nonce: 1,
+            signature_expiration_ledger: 100,
+            signature: ScVal::Void,
+        }),
+        root_invocation: SorobanAuthorizedInvocation {
+            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                contract_address: ScAddress::Contract(ContractId(Hash([0x10; 32]))),
+                function_name: ScSymbol(b"f".to_vec().try_into().unwrap()),
+                args: VecM::default(),
+            }),
+            sub_invocations: VecM::default(),
+        },
+    };
+    let raw = auth.to_xdr(Limits::none()).unwrap();
+    let rep = inspect_bytes(
+        &raw,
+        InputFormat::Binary,
+        PayloadType::AuthEntry,
+        &NetworkContext::none(),
+        "0.1.0",
+    )
+    .unwrap();
+    let eval = evaluate(
+        &exp_policy,
+        &rep,
+        EvalOptions {
+            fail_on_warn: false,
+            reference_ledger: Some(5000),
+        },
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+    assert!(eval.findings.iter().any(|f| f.rule_id == "SC-SOROBAN-003"));
+
+    // 4. S... secret key and G... account key rejected in contract-ID policy fields
+    let g_key = Strkey::PublicKeyEd25519(stellar_strkey::ed25519::PublicKey([1u8; 32]))
+        .to_string()
+        .as_str()
+        .to_owned();
+    let s_key = format!("S{}", "A".repeat(55));
+    for bad in [&g_key, &s_key] {
+        let err = Policy::from_toml_str(&format!(
+            "schema_version = \"1\"\n[rules.soroban_contracts]\ndenylist = [\"{bad}\"]\n"
+        ))
+        .unwrap_err();
+        assert_eq!(err.exit_code(), 3);
+    }
+}

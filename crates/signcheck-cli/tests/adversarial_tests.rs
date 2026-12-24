@@ -380,7 +380,15 @@ allow_underlying_contracts = ["W_INVALID_STRKEY"]
 fn adv_09_policy_limits_adv_10_trailing_bytes_adv_11_oversized_and_adv_12_symlink() {
     let dir = temp_dir("bounds_and_io");
 
-    // 9. Oversized policy (> 256 KiB) -> exit 3
+    // 9. Oversized policy (> 256 KiB) and wrong schema_version = "2" -> exit 3
+    let bad_ver = dir.join("bad_ver.toml");
+    fs::write(&bad_ver, "schema_version = \"2\"\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_stellar-signcheck"))
+        .args(["policy", "validate", bad_ver.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(3));
+
     let big_policy = dir.join("big.toml");
     let mut big_content = String::from("schema_version = \"1\"\n# ");
     big_content.push_str(&"a".repeat(270_000));

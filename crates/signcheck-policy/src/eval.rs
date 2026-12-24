@@ -89,7 +89,7 @@ pub fn evaluate(
                         xdr_path: "network_context.network_id".to_string(),
                         actual_value: Some(actual_id.clone()),
                         expected_value: Some(expected_id.clone()),
-                        evidence_class: EvidenceClass::DecodedXdr,
+                        evidence_class: EvidenceClass::OperatorDeclared,
                         unresolved_reason: None,
                     });
                     rule_results.push(RuleResult {
@@ -447,7 +447,10 @@ pub fn evaluate(
                     (min_t, max_t) => {
                         let min_v = min_t.unwrap_or(0);
                         let max_v = max_t.unwrap_or(0);
-                        if cfg.disallow_open_max_time && max_v == 0 {
+                        if max_v == 0
+                            && (cfg.disallow_open_max_time
+                                || cfg.max_validity_window_secs.is_some())
+                        {
                             failed = true;
                             findings.push(Finding {
                                 rule_id: "SC-CLASSIC-007".to_string(),
@@ -457,6 +460,21 @@ pub fn evaluate(
                                 xdr_path: "tx.preconditions.max_time".to_string(),
                                 actual_value: Some("0".to_string()),
                                 expected_value: Some("max_time > 0".to_string()),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        } else if max_v > 0 && max_v < min_v {
+                            failed = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CLASSIC-007".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "TimeBounds invalid: max_time ({max_v}) < min_time ({min_v})"
+                                ),
+                                xdr_path: "tx.preconditions".to_string(),
+                                actual_value: Some(format!("min={min_v},max={max_v}")),
+                                expected_value: Some("max_time >= min_time".to_string()),
                                 evidence_class: EvidenceClass::DecodedXdr,
                                 unresolved_reason: None,
                             });
@@ -643,6 +661,27 @@ pub fn evaluate(
                                 ),
                                 actual_value: Some(exp.to_string()),
                                 expected_value: Some(format!("<= {abs_max}")),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                    }
+                    if let Some(ref_ledger) = options.reference_ledger {
+                        if exp < ref_ledger {
+                            status = RuleStatus::Fail;
+                            findings.push(Finding {
+                                rule_id: "SC-SOROBAN-003".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "Soroban auth expiration ledger {exp} is already expired relative to reference_ledger {ref_ledger}"
+                                ),
+                                xdr_path: format!(
+                                    "{}.credentials.signature_expiration_ledger",
+                                    entry.xdr_path
+                                ),
+                                actual_value: Some(exp.to_string()),
+                                expected_value: Some(format!(">= {ref_ledger}")),
                                 evidence_class: EvidenceClass::DecodedXdr,
                                 unresolved_reason: None,
                             });

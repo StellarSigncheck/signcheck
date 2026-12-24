@@ -142,3 +142,73 @@ severity = "block"
     assert_eq!(sv["version"], "2.1.0");
     assert_eq!(sv["runs"][0]["results"].as_array().unwrap().len(), 0);
 }
+
+#[test]
+fn human_output_displays_details_and_policy_evidence_class_is_not_decoded_xdr() {
+    use signcheck_xdr::{NetworkAlias, NetworkContext};
+    use stellar_xdr::{SetOptionsOp, Signer, SignerKey};
+
+    let policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+expected_network = "mainnet"
+[rules.classic_account_merge]
+severity = "block"
+"#,
+    )
+    .unwrap();
+    let raw = build_tx(vec![
+        Operation {
+            source_account: None,
+            body: OperationBody::AccountMerge(MuxedAccount::Ed25519(Uint256([2u8; 32]))),
+        },
+        Operation {
+            source_account: None,
+            body: OperationBody::SetOptions(SetOptionsOp {
+                inflation_dest: None,
+                clear_flags: None,
+                set_flags: None,
+                master_weight: Some(0),
+                low_threshold: None,
+                med_threshold: None,
+                high_threshold: None,
+                home_domain: None,
+                signer: Some(Signer {
+                    key: SignerKey::Ed25519(Uint256([3u8; 32])),
+                    weight: 5,
+                }),
+            }),
+        },
+    ]);
+    let testnet = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
+    let insp = inspect_bytes(
+        &raw,
+        InputFormat::Binary,
+        PayloadType::Envelope,
+        &testnet,
+        "0.1.0",
+    )
+    .unwrap();
+    let eval = evaluate(&policy, &insp, EvalOptions::default()).unwrap();
+    let rep = Report::from_check(insp, eval);
+
+    let human = render_human(&rep);
+    assert!(human.contains("destination=G"));
+    assert!(human.contains("signer_key=G"));
+
+    let json: serde_json::Value = serde_json::from_str(&render_json(&rep).unwrap()).unwrap();
+    let policy_finding = json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["rule_id"] == "SC-POLICY-001")
+        .unwrap();
+    assert_ne!(policy_finding["evidence_class"], "DECODED_XDR");
+    let policy_src = json["evidence_sources"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["source_type"] == "policy_toml")
+        .unwrap();
+    assert_ne!(policy_src["evidence_class"], "DECODED_XDR");
+}
