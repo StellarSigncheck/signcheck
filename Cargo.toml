@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/signcheck-xdr",
     "crates/signcheck-policy",
+    "crates/signcheck-report",
     "crates/signcheck-cli",
 ]
 

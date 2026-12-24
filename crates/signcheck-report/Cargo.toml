@@ -1,0 +1,16 @@
+[package]
+name = "signcheck-report"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+signcheck-policy = { path = "../signcheck-policy" }
+signcheck-xdr = { path = "../signcheck-xdr" }
+thiserror.workspace = true
+
+[dev-dependencies]
+stellar-xdr.workspace = true

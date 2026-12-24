@@ -611,6 +611,8 @@ dependencies = [
  "clap",
  "serde",
  "serde_json",
+ "signcheck-policy",
+ "signcheck-report",
  "signcheck-xdr",
  "stellar-xdr",
 ]
@@ -629,6 +631,18 @@ dependencies = [
  "stellar-xdr",
  "thiserror",
  "toml",
+]
+
+[[package]]
+name = "signcheck-report"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "signcheck-policy",
+ "signcheck-xdr",
+ "stellar-xdr",
+ "thiserror",
 ]
 
 [[package]]

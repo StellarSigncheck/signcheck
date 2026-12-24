@@ -31,8 +31,8 @@ jobs:
       - name: Run tests
         run: cargo test --workspace --locked
 
-      - name: Verify offline CLI inspect with zero network dependency
+      - name: Verify offline CLI inspect, policy validate, and check
         run: |
           cargo build --bin stellar-signcheck --locked
           ./target/debug/stellar-signcheck --version
-          cargo test --package signcheck-cli --test cli_offline_tests --locked
+          cargo test --package signcheck-cli --tests --locked

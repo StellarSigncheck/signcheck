@@ -12,9 +12,10 @@ pub use ingest::{
 };
 pub use ir::{
     build_inspection_report, AuthEntrySummary, AuthInvocationNode, Cap84AddressRef,
-    Cap85ExecutableRef, CoverageSummary, EvidenceClass, FootprintSummary, InspectionReport,
-    OperationDetail, OperationSummary, SignaturePresence, SorobanSummary, TxSummary,
-    UnresolvedItem, MAX_AUTH_DEPTH, MAX_SCVAL_NODES, REPORT_SCHEMA_VERSION,
+    Cap85ExecutableRef, CoverageSummary, EvidenceClass, EvidenceSource, FootprintSummary,
+    InputSummary, InspectionReport, Observations, OperationDetail, OperationSummary,
+    SignaturePresence, SorobanSummary, TxSummary, UnresolvedItem, MAX_AUTH_DEPTH, MAX_SCVAL_NODES,
+    REPORT_SCHEMA_VERSION,
 };
 pub use network::{
     derive_network_id, NetworkAlias, NetworkContext, NetworkContextReport, FUTURENET_PASSPHRASE,

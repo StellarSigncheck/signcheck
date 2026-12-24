@@ -13,6 +13,8 @@ path = "src/main.rs"
 clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+signcheck-policy = { path = "../signcheck-policy" }
+signcheck-report = { path = "../signcheck-report" }
 signcheck-xdr = { path = "../signcheck-xdr" }
 
 [dev-dependencies]
