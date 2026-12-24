@@ -2,13 +2,13 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use stellar_strkey::{Contract, MuxedContract as StrkeyMuxedContract, Strkey};
 use stellar_xdr::{
-    AccountId, Asset, ChangeTrustAsset, ContractExecutable, CreateContractArgs,
+    AccountId, Asset, ChangeTrustAsset, ContractExecutable, ContractIdPreimage, CreateContractArgs,
     CreateContractArgsV2, DecoratedSignature, FeeBumpTransactionInnerTx, Hash, HashIdPreimage,
     HashIdPreimageSorobanAuthorization, HashIdPreimageSorobanAuthorizationWithAddress,
     HostFunction, LedgerKey, Limits, MuxedAccount, Operation, OperationBody, Preconditions,
-    PublicKey, ScAddress, ScVal, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
-    SorobanAuthorizedInvocation, SorobanCredentials, Transaction, TransactionEnvelope,
-    TransactionExt, TransactionV0, WriteXdr,
+    PublicKey, ScAddress, ScVal, SignerKey, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanCredentials, SorobanDelegateSignature, Transaction,
+    TransactionEnvelope, TransactionExt, TransactionV0, WriteXdr,
 };
 
 use crate::error::SigncheckXdrError;
@@ -26,6 +26,8 @@ pub enum EvidenceClass {
     DecodedXdr,
     Inferred,
     Unknown,
+    PolicyConfig,
+    OperatorDeclared,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -137,6 +139,7 @@ pub enum OperationDetail {
         clear_flags: Option<u32>,
         home_domain: Option<String>,
         inflation_dest: Option<String>,
+        signer_key: Option<String>,
         signer_weight: Option<u32>,
     },
     ChangeTrust {
@@ -298,6 +301,30 @@ impl ExtractionState {
                 evidence_class: EvidenceClass::Unknown,
             });
         }
+    }
+
+    fn visit_delegate_signatures(
+        &mut self,
+        delegates: &[SorobanDelegateSignature],
+        path: &str,
+        depth: usize,
+    ) -> Result<(), SigncheckXdrError> {
+        if depth > MAX_AUTH_DEPTH {
+            return Err(SigncheckXdrError::AuthDepthExceeded {
+                limit: MAX_AUTH_DEPTH,
+            });
+        }
+        for (i, d) in delegates.iter().enumerate() {
+            let dpath = format!("{path}[{i}]");
+            let _ = self.inspect_sc_address(&d.address, &format!("{dpath}.address"));
+            self.visit_scval(&d.signature, &format!("{dpath}.signature"))?;
+            self.visit_delegate_signatures(
+                &d.nested_delegates,
+                &format!("{dpath}.nested_delegates"),
+                depth + 1,
+            )?;
+        }
+        Ok(())
     }
 
     fn visit_scval(&mut self, val: &ScVal, path: &str) -> Result<(), SigncheckXdrError> {
@@ -550,25 +577,27 @@ fn extract_tx_v1(
 
     let soroban = match &tx.ext {
         TransactionExt::V0 => None,
-        TransactionExt::V1(data) => Some(SorobanSummary {
-            resource_fee_stroops: data.resource_fee,
-            footprint: FootprintSummary {
-                read_only: data
-                    .resources
-                    .footprint
-                    .read_only
-                    .iter()
-                    .map(format_ledger_key)
-                    .collect(),
-                read_write: data
-                    .resources
-                    .footprint
-                    .read_write
-                    .iter()
-                    .map(format_ledger_key)
-                    .collect(),
-            },
-        }),
+        TransactionExt::V1(data) => {
+            let mut read_only = Vec::with_capacity(data.resources.footprint.read_only.len());
+            for (i, key) in data.resources.footprint.read_only.iter().enumerate() {
+                let kpath = format!("tx.soroban.footprint.read_only[{i}]");
+                inspect_footprint_key(key, &kpath, state)?;
+                read_only.push(format_ledger_key(key));
+            }
+            let mut read_write = Vec::with_capacity(data.resources.footprint.read_write.len());
+            for (i, key) in data.resources.footprint.read_write.iter().enumerate() {
+                let kpath = format!("tx.soroban.footprint.read_write[{i}]");
+                inspect_footprint_key(key, &kpath, state)?;
+                read_write.push(format_ledger_key(key));
+            }
+            Some(SorobanSummary {
+                resource_fee_stroops: data.resource_fee,
+                footprint: FootprintSummary {
+                    read_only,
+                    read_write,
+                },
+            })
+        }
     };
 
     let (signatures, inner_signatures) = match outer_sigs {
@@ -640,14 +669,17 @@ fn extract_operations(
                 if so.home_domain.is_some() {
                     mutated.push("home_domain".to_string());
                 }
-                let signer_weight = so.signer.as_ref().map(|s| {
-                    if s.weight == 0 {
-                        mutated.push("signer_removed".to_string());
-                    } else {
-                        mutated.push("signer_added_or_changed".to_string());
+                let (signer_key, signer_weight) = match &so.signer {
+                    Some(s) => {
+                        if s.weight == 0 {
+                            mutated.push("signer_removed".to_string());
+                        } else {
+                            mutated.push("signer_added_or_changed".to_string());
+                        }
+                        (Some(format_signer_key(&s.key)), Some(s.weight))
                     }
-                    s.weight
-                });
+                    None => (None, None),
+                };
                 (
                     "set_options".to_string(),
                     OperationDetail::SetOptions {
@@ -660,6 +692,7 @@ fn extract_operations(
                         clear_flags: so.clear_flags,
                         home_domain: so.home_domain.as_ref().map(|d| d.to_utf8_string_lossy()),
                         inflation_dest: so.inflation_dest.as_ref().map(format_account_id),
+                        signer_key,
                         signer_weight,
                     },
                 )
@@ -764,6 +797,10 @@ fn inspect_host_function(
 }
 
 fn inspect_create_contract(args: &CreateContractArgs, path: &str, state: &mut ExtractionState) {
+    if let ContractIdPreimage::Address(a) = &args.contract_id_preimage {
+        let _ =
+            state.inspect_sc_address(&a.address, &format!("{path}.contract_id_preimage.address"));
+    }
     state.inspect_contract_executable(&args.executable, &format!("{path}.executable"));
 }
 
@@ -772,6 +809,10 @@ fn inspect_create_contract_v2(
     path: &str,
     state: &mut ExtractionState,
 ) -> Result<(), SigncheckXdrError> {
+    if let ContractIdPreimage::Address(a) = &args.contract_id_preimage {
+        let _ =
+            state.inspect_sc_address(&a.address, &format!("{path}.contract_id_preimage.address"));
+    }
     state.inspect_contract_executable(&args.executable, &format!("{path}.executable"));
     for (i, arg) in args.constructor_args.iter().enumerate() {
         state.visit_scval(arg, &format!("{path}.constructor_args[{i}]"))?;
@@ -839,19 +880,25 @@ fn extract_auth_entry(
                 &addr_cred.signature,
                 &format!("{path}.credentials.signature"),
             )?;
-            let hash = compute_soroban_auth_hash(
-                network,
-                addr_cred.nonce,
-                addr_cred.signature_expiration_ledger,
-                Some(&addr_cred.address),
-                &entry.root_invocation,
+            state.visit_delegate_signatures(
+                &wd.delegates,
+                &format!("{path}.credentials.delegates"),
+                1,
             )?;
+            if network.is_network_aware() {
+                state.unresolved_items.push(UnresolvedItem {
+                    kind: "soroban_delegate_auth_payload_hash".to_string(),
+                    xdr_path: format!("{path}.credentials"),
+                    reason: "stellar-xdr 30.0.0 does not define a dedicated HashIdPreimage variant for SorobanCredentials::AddressWithDelegates".to_string(),
+                    evidence_class: EvidenceClass::Unknown,
+                });
+            }
             (
                 "address_with_delegates".to_string(),
                 Some(addr_str),
                 Some(addr_cred.nonce),
                 Some(addr_cred.signature_expiration_ledger),
-                hash,
+                None,
             )
         }
     };
@@ -1023,6 +1070,36 @@ fn format_change_trust_asset(asset: &ChangeTrustAsset) -> String {
             format!("{code}:{}", format_account_id(&a.issuer))
         }
         ChangeTrustAsset::PoolShare(_) => "liquidity_pool_share".to_string(),
+    }
+}
+
+fn inspect_footprint_key(
+    key: &LedgerKey,
+    path: &str,
+    state: &mut ExtractionState,
+) -> Result<(), SigncheckXdrError> {
+    if let LedgerKey::ContractData(cd) = key {
+        let _ = state.inspect_sc_address(&cd.contract, &format!("{path}.contract"));
+        state.visit_scval(&cd.key, &format!("{path}.key"))?;
+    }
+    Ok(())
+}
+
+fn format_signer_key(key: &SignerKey) -> String {
+    match key {
+        SignerKey::Ed25519(k) => strkey_to_string(Strkey::PublicKeyEd25519(
+            stellar_strkey::ed25519::PublicKey(k.0),
+        )),
+        SignerKey::PreAuthTx(k) => {
+            strkey_to_string(Strkey::PreAuthTx(stellar_strkey::PreAuthTx(k.0)))
+        }
+        SignerKey::HashX(k) => strkey_to_string(Strkey::HashX(stellar_strkey::HashX(k.0))),
+        SignerKey::Ed25519SignedPayload(p) => {
+            match stellar_strkey::ed25519::SignedPayload::new(p.ed25519.0, p.payload.as_slice()) {
+                Ok(sp) => strkey_to_string(Strkey::SignedPayloadEd25519(sp)),
+                Err(_) => format!("signed_payload:{}", hex::encode(p.ed25519.0)),
+            }
+        }
     }
 }
 

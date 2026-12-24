@@ -498,3 +498,146 @@ fn network_context_isolation_and_conflict_rejection() {
     ));
     assert_eq!(conflict.exit_code(), 3);
 }
+
+#[test]
+fn footprint_scval_budget_and_cap84_in_footprint_and_create_contract_and_set_options_signer_key() {
+    use stellar_xdr::{
+        ContractDataDurability, LedgerKeyContractData, SetOptionsOp, Signer, SignerKey,
+    };
+
+    // 1. >10,000 ScVal nodes inside footprint.read_only -> ScValBudgetExceeded (exit 3)
+    let many_vals: Vec<ScVal> = (0..10_010).map(ScVal::U32).collect();
+    let big_fp_env = sample_tx_v1(
+        vec![],
+        vec![],
+        TransactionExt::V1(SorobanTransactionData {
+            ext: SorobanTransactionDataExt::V0,
+            resources: SorobanResources {
+                footprint: LedgerFootprint {
+                    read_only: vec![LedgerKey::ContractData(LedgerKeyContractData {
+                        contract: ScAddress::Contract(ContractId(Hash([0x01; 32]))),
+                        key: ScVal::Vec(Some(many_vals.try_into().unwrap())),
+                        durability: ContractDataDurability::Persistent,
+                    })]
+                    .try_into()
+                    .unwrap(),
+                    read_write: VecM::default(),
+                },
+                instructions: 100,
+                disk_read_bytes: 0,
+                write_bytes: 0,
+            },
+            resource_fee: 100,
+        }),
+    );
+    let err = inspect_bytes(
+        &to_xdr_bytes(&big_fp_env),
+        InputFormat::Binary,
+        PayloadType::Envelope,
+        &NetworkContext::none(),
+        "0.1.0",
+    )
+    .unwrap_err();
+    assert!(matches!(err, SigncheckXdrError::ScValBudgetExceeded { .. }));
+    assert_eq!(err.exit_code(), 3);
+
+    // 2. CAP-84 W... in footprint.read_only AND CreateContract preimage + SetOptions signer_key
+    let muxed_fp = ScAddress::MuxedContract(MuxedContract {
+        id: 111,
+        contract_id: ContractId(Hash([0x12; 32])),
+    });
+    let muxed_cc = ScAddress::MuxedContract(MuxedContract {
+        id: 222,
+        contract_id: ContractId(Hash([0x34; 32])),
+    });
+    let ops = vec![
+        Operation {
+            source_account: None,
+            body: OperationBody::SetOptions(SetOptionsOp {
+                inflation_dest: None,
+                clear_flags: None,
+                set_flags: None,
+                master_weight: None,
+                low_threshold: None,
+                med_threshold: None,
+                high_threshold: None,
+                home_domain: None,
+                signer: Some(Signer {
+                    key: SignerKey::Ed25519(Uint256([0x77; 32])),
+                    weight: 5,
+                }),
+            }),
+        },
+        Operation {
+            source_account: None,
+            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                host_function: HostFunction::CreateContract(CreateContractArgs {
+                    contract_id_preimage: ContractIdPreimage::Address(
+                        stellar_xdr::ContractIdPreimageFromAddress {
+                            address: muxed_cc,
+                            salt: Uint256([0x56; 32]),
+                        },
+                    ),
+                    executable: ContractExecutable::Wasm(Hash([0x88; 32])),
+                }),
+                auth: VecM::default(),
+            }),
+        },
+    ];
+    let env = sample_tx_v1(
+        ops,
+        vec![],
+        TransactionExt::V1(SorobanTransactionData {
+            ext: SorobanTransactionDataExt::V0,
+            resources: SorobanResources {
+                footprint: LedgerFootprint {
+                    read_only: vec![LedgerKey::ContractData(LedgerKeyContractData {
+                        contract: muxed_fp,
+                        key: ScVal::Void,
+                        durability: ContractDataDurability::Persistent,
+                    })]
+                    .try_into()
+                    .unwrap(),
+                    read_write: VecM::default(),
+                },
+                instructions: 100,
+                disk_read_bytes: 0,
+                write_bytes: 0,
+            },
+            resource_fee: 100,
+        }),
+    );
+    let report = inspect_bytes(
+        &to_xdr_bytes(&env),
+        InputFormat::Binary,
+        PayloadType::Envelope,
+        &NetworkContext::none(),
+        "0.1.0",
+    )
+    .unwrap();
+
+    assert_eq!(report.observations.cap84_addresses.len(), 2);
+    assert!(report
+        .observations
+        .cap84_addresses
+        .iter()
+        .any(|c| c.mux_id == 111 && c.xdr_path.contains("footprint.read_only[0]")));
+    assert!(report
+        .observations
+        .cap84_addresses
+        .iter()
+        .any(|c| c.mux_id == 222 && c.xdr_path.contains("contract_id_preimage.address")));
+
+    let tx = report.observations.transaction.unwrap();
+    match &tx.operations[0].detail {
+        OperationDetail::SetOptions {
+            signer_key,
+            signer_weight,
+            ..
+        } => {
+            assert_eq!(*signer_weight, Some(5));
+            assert!(signer_key.as_deref().is_some_and(|k| k.starts_with('G')));
+        }
+        other => panic!("expected SetOptions, got {other:?}"),
+    }
+}
