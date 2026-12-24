@@ -4,8 +4,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use signcheck_policy::{Finding, PolicyEvaluation, RuleResult, RuleStatus, Severity, Verdict};
 use signcheck_xdr::{
-    CoverageSummary, EvidenceClass, EvidenceSource, InputSummary, InspectionReport,
-    NetworkContextReport, Observations, OperationDetail, UnresolvedItem, REPORT_SCHEMA_VERSION,
+    AuthInvocationNode, CoverageSummary, EvidenceClass, EvidenceSource, InputSummary,
+    InspectionReport, NetworkContextReport, Observations, OperationDetail, UnresolvedItem,
+    REPORT_SCHEMA_VERSION,
 };
 use thiserror::Error;
 
@@ -81,7 +82,7 @@ impl Report {
                 "Policy TOML v{} (sha256:{})",
                 eval.policy_schema_version, eval.policy_sha256
             ),
-            evidence_class: EvidenceClass::DecodedXdr,
+            evidence_class: EvidenceClass::PolicyConfig,
         });
 
         let verdict = match eval.verdict {
@@ -166,24 +167,89 @@ pub fn render_human(report: &Report) -> String {
         if let Some(outer) = tx.outer_fee_stroops {
             let _ = writeln!(out, "Outer fee    : {outer}");
         }
+        if let Some(inner_sigs) = &tx.inner_signatures {
+            let _ = writeln!(out, "Inner sigs   : {} present", inner_sigs.signature_count);
+        }
+        let _ = writeln!(
+            out,
+            "Preconditions: {} (min_time={:?}, max_time={:?})",
+            tx.preconditions.kind, tx.preconditions.min_time, tx.preconditions.max_time
+        );
+        if let Some(soroban) = &tx.soroban {
+            let _ = writeln!(
+                out,
+                "Footprint    : read_only={} read_write={}",
+                soroban.footprint.read_only.len(),
+                soroban.footprint.read_write.len()
+            );
+        }
         let _ = writeln!(out, "Operations   : {}", tx.operations.len());
         for op in &tx.operations {
             let _ = writeln!(out, "  [{}] {}", op.index, op.op_type);
-            if let OperationDetail::InvokeHostFunction {
-                host_function_type,
-                contract_id,
-                function_name,
-                auth_entries,
-            } = &op.detail
-            {
-                let _ = writeln!(
-                    out,
-                    "      host_function={} contract={} fn={} auth_entries={}",
+            match &op.detail {
+                OperationDetail::AccountMerge { destination } => {
+                    let _ = writeln!(out, "      destination={destination}");
+                }
+                OperationDetail::SetOptions {
+                    mutated_fields,
+                    signer_key,
+                    signer_weight,
+                    ..
+                } => {
+                    let _ = writeln!(out, "      mutated_fields={}", mutated_fields.join(","));
+                    if let Some(sk) = signer_key {
+                        let _ = writeln!(
+                            out,
+                            "      signer_key={sk} signer_weight={:?}",
+                            signer_weight
+                        );
+                    }
+                }
+                OperationDetail::ChangeTrust {
+                    asset,
+                    limit_stroops,
+                    limit_classification,
+                    ..
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "      asset={asset} limit={limit_stroops} ({limit_classification})"
+                    );
+                }
+                OperationDetail::Clawback {
+                    asset,
+                    from,
+                    amount_stroops,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "      asset={asset} from={from} amount={amount_stroops}"
+                    );
+                }
+                OperationDetail::InvokeHostFunction {
                     host_function_type,
-                    contract_id.as_deref().unwrap_or("-"),
-                    function_name.as_deref().unwrap_or("-"),
-                    auth_entries.len()
-                );
+                    contract_id,
+                    function_name,
+                    auth_entries,
+                } => {
+                    let _ = writeln!(
+                        out,
+                        "      host_function={} contract={} fn={} auth_entries={}",
+                        host_function_type,
+                        contract_id.as_deref().unwrap_or("-"),
+                        function_name.as_deref().unwrap_or("-"),
+                        auth_entries.len()
+                    );
+                    for a in auth_entries {
+                        let _ = writeln!(
+                            out,
+                            "      auth: credentials={} exp_ledger={:?}",
+                            a.credentials_type, a.signature_expiration_ledger
+                        );
+                        render_auth_tree(&mut out, &a.root_invocation, 4);
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -191,9 +257,10 @@ pub fn render_human(report: &Report) -> String {
     if let Some(auth) = &report.observations.standalone_auth_entry {
         let _ = writeln!(
             out,
-            "Auth entry   : {} ({})",
-            auth.credentials_type, auth.root_invocation.function_type
+            "Auth entry   : {} (exp_ledger={:?})",
+            auth.credentials_type, auth.signature_expiration_ledger
         );
+        render_auth_tree(&mut out, &auth.root_invocation, 2);
     }
 
     if !report.observations.cap84_addresses.is_empty() {
@@ -259,6 +326,21 @@ pub fn render_human(report: &Report) -> String {
         "Note         : Soroban authorization trees record authorized intent only and are not complete execution traces."
     );
     out
+}
+
+fn render_auth_tree(out: &mut String, node: &AuthInvocationNode, indent: usize) {
+    let pad = " ".repeat(indent);
+    let _ = writeln!(
+        out,
+        "{pad}- [depth={}] {} contract={} fn={}",
+        node.depth,
+        node.function_type,
+        node.contract_id.as_deref().unwrap_or("-"),
+        node.function_name.as_deref().unwrap_or("-")
+    );
+    for sub in &node.sub_invocations {
+        render_auth_tree(out, sub, indent + 2);
+    }
 }
 
 struct SarifRuleDef {

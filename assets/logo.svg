@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120" width="120" height="120" role="img" aria-label="StellarSigncheck emblem">
+  <defs>
+    <linearGradient id="shieldGrad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0EA5E9" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+  </defs>
+  <path d="M60 10 L102 26 V60 C102 85 84 103 60 112 C36 103 18 85 18 60 V26 Z" fill="url(#shieldGrad)" />
+  <path d="M60 18 L94 31 V60 C94 80 79 96 60 103 C41 96 26 80 26 60 V31 Z" fill="none" stroke="#FFFFFF" stroke-opacity="0.35" stroke-width="2" />
+  <path d="M41 61 L54 74 L80 46" fill="none" stroke="#FFFFFF" stroke-width="8" stroke-linecap="round" stroke-linejoin="round" />
+</svg>

@@ -25,7 +25,7 @@ Top-level fields:
 - `evidence_sources`: array of source descriptors
 
 ### Runtime Evidence Classes
-Only runtime classes appear in reports: `DECODED_XDR`, `OBSERVED_LIVE`, `INFERRED`, `UNKNOWN`.
+Only runtime classes appear in reports: `DECODED_XDR`, `OBSERVED_LIVE`, `INFERRED`, `POLICY_CONFIG`, `OPERATOR_DECLARED`, `UNKNOWN`.
 
 ## SARIF 2.1.0 Mapping (`--format sarif`)
 - `$schema`: `"https://json.schemastore.org/sarif-2.1.0.json"`

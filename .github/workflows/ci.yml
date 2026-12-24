@@ -15,7 +15,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
@@ -33,9 +33,14 @@ jobs:
 
       - name: Verify network-isolated offline CLI execution
         run: |
+          set -euo pipefail
           cargo build --bin stellar-signcheck --locked
-          if unshare -r -n true 2>/dev/null; then
-            echo "NETWORK_ISOLATION=unshare_active"
+          if sudo -n unshare -n true 2>/dev/null; then
+            echo "NETWORK_ISOLATION=sudo_unshare_netns_active"
+            sudo -n unshare -n -- sudo -u "$USER" env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" ./target/debug/stellar-signcheck --version
+            sudo -n unshare -n -- sudo -u "$USER" env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" cargo test --package signcheck-cli --tests --offline --locked
+          elif unshare -r -n true 2>/dev/null; then
+            echo "NETWORK_ISOLATION=unshare_userns_active"
             unshare -r -n ./target/debug/stellar-signcheck --version
             unshare -r -n cargo test --package signcheck-cli --tests --offline --locked
           else

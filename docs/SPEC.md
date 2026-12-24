@@ -103,6 +103,8 @@ Top-level canonical JSON fields (zero wall-clock timestamps in offline mode):
 - `DECODED_XDR`: Directly observed in decoded XDR bytes.
 - `OBSERVED_LIVE`: Retrieved from explicitly configured RPC endpoint with recorded ledger sequence (v0.2+).
 - `INFERRED`: Reasoned structural risk classification derived from decoded XDR.
+- `POLICY_CONFIG`: Derived from operator-supplied `policy.toml` configuration.
+- `OPERATOR_DECLARED`: Derived from operator-declared CLI context (such as `--network` or `--network-passphrase`).
 - `UNKNOWN`: Not established from available inputs.
 
 ---
