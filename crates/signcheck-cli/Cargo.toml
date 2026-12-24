@@ -19,4 +19,9 @@ signcheck-xdr = { path = "../signcheck-xdr" }
 
 [dev-dependencies]
 base64.workspace = true
+stellar-strkey.workspace = true
 stellar-xdr.workspace = true
+
+[[bench]]
+name = "offline_latency"
+harness = false
