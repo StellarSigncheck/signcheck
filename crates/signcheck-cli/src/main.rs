@@ -1,18 +1,21 @@
-use std::fs::File;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::json;
+use signcheck_policy::{evaluate, EvalError, EvalOptions, Policy, PolicyError, Verdict};
+use signcheck_report::{render_human, render_json, render_sarif, Report, ReportError};
 use signcheck_xdr::{
-    inspect_reader, InputFormat, InspectionReport, NetworkAlias, NetworkContext, PayloadType,
-    SigncheckXdrError,
+    inspect_reader, InputFormat, NetworkAlias, NetworkContext, PayloadType, SigncheckXdrError,
 };
 
 #[derive(Debug, Parser)]
 #[command(
     name = "stellar-signcheck",
     version,
-    about = "Offline-first, read-only pre-signing XDR verifier for Stellar Classic and Soroban (Protocol 30)."
+    about = "Offline-first, read-only pre-signing XDR verifier and policy engine for Stellar Classic and Soroban (Protocol 30)."
 )]
 struct Cli {
     #[command(subcommand)]
@@ -43,8 +46,73 @@ enum Commands {
         network_passphrase: Option<String>,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
-        format: OutputFormat,
+        #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
+        format: InspectOutputFormat,
+
+        /// Write output safely to a file (refuses symlinks, atomic rename).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Evaluate an XDR payload against a TOML v1 policy file offline.
+    Check {
+        /// Path to XDR file, or '-' to read from stdin.
+        input: String,
+
+        /// Path to TOML v1 policy file.
+        #[arg(long)]
+        policy: PathBuf,
+
+        /// Input encoding format.
+        #[arg(long, value_enum, default_value_t = CliInputFormat::Auto)]
+        input_format: CliInputFormat,
+
+        /// Expected XDR payload type.
+        #[arg(long, value_enum, default_value_t = CliPayloadType::Auto)]
+        payload_type: CliPayloadType,
+
+        /// Operator-declared network alias (offline context only).
+        #[arg(long, value_enum)]
+        network: Option<CliNetwork>,
+
+        /// Operator-declared custom network passphrase (offline context only).
+        #[arg(long)]
+        network_passphrase: Option<String>,
+
+        /// Optional operator-supplied reference ledger for relative Soroban auth expiration checks.
+        #[arg(long)]
+        reference_ledger: Option<u32>,
+
+        /// Promote warn-severity findings to BLOCK (exit code 2).
+        #[arg(long)]
+        fail_on_warn: bool,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = CheckOutputFormat::Human)]
+        format: CheckOutputFormat,
+
+        /// Write output safely to a file (refuses symlinks, atomic rename).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+
+    /// Policy management commands.
+    Policy {
+        #[command(subcommand)]
+        command: PolicyCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum PolicyCommands {
+    /// Validate a TOML v1 policy file strictly.
+    Validate {
+        /// Path to TOML v1 policy file.
+        file: PathBuf,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
+        format: InspectOutputFormat,
     },
 }
 
@@ -100,23 +168,97 @@ impl From<CliNetwork> for NetworkAlias {
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
-enum OutputFormat {
+enum InspectOutputFormat {
     Human,
     Json,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CheckOutputFormat {
+    Human,
+    Json,
+    Sarif,
+}
+
+enum CliError {
+    Xdr(SigncheckXdrError),
+    Policy(PolicyError),
+    Eval(EvalError),
+    Report(ReportError),
+    Io(io::Error),
+}
+
+impl CliError {
+    fn code(&self) -> &'static str {
+        match self {
+            Self::Xdr(e) => e.code(),
+            Self::Policy(e) => e.code(),
+            Self::Eval(e) => e.code(),
+            Self::Report(_) => "ERR_REPORT_SERIALIZE",
+            Self::Io(_) => "ERR_IO",
+        }
+    }
+
+    fn exit_code(&self) -> u8 {
+        match self {
+            Self::Xdr(e) => e.exit_code() as u8,
+            Self::Policy(e) => e.exit_code() as u8,
+            Self::Eval(e) => e.exit_code() as u8,
+            Self::Report(_) | Self::Io(_) => 1,
+        }
+    }
+
+    fn message(&self) -> String {
+        match self {
+            Self::Xdr(e) => e.to_string(),
+            Self::Policy(e) => e.to_string(),
+            Self::Eval(e) => e.to_string(),
+            Self::Report(e) => e.to_string(),
+            Self::Io(e) => e.to_string(),
+        }
+    }
+}
+
+impl From<SigncheckXdrError> for CliError {
+    fn from(e: SigncheckXdrError) -> Self {
+        Self::Xdr(e)
+    }
+}
+impl From<PolicyError> for CliError {
+    fn from(e: PolicyError) -> Self {
+        Self::Policy(e)
+    }
+}
+impl From<EvalError> for CliError {
+    fn from(e: EvalError) -> Self {
+        Self::Eval(e)
+    }
+}
+impl From<ReportError> for CliError {
+    fn from(e: ReportError) -> Self {
+        Self::Report(e)
+    }
+}
+impl From<io::Error> for CliError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
 }
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match run(cli) {
-        Ok(()) => ExitCode::from(0),
+        Ok(code) => ExitCode::from(code),
         Err(err) => {
-            eprintln!("error [{}]: {err}", err.code());
-            ExitCode::from(err.exit_code() as u8)
+            eprintln!("error [{}]: {}", err.code(), err.message());
+            ExitCode::from(err.exit_code())
         }
     }
 }
 
-fn run(cli: Cli) -> Result<(), SigncheckXdrError> {
+fn run(cli: Cli) -> Result<u8, CliError> {
+    let version = env!("CARGO_PKG_VERSION");
+
     match cli.command {
         Commands::Inspect {
             input,
@@ -125,106 +267,216 @@ fn run(cli: Cli) -> Result<(), SigncheckXdrError> {
             network,
             network_passphrase,
             format,
+            out,
         } => {
             let net_ctx = NetworkContext::resolve(network.map(Into::into), network_passphrase)?;
-            let version = env!("CARGO_PKG_VERSION");
-
-            let report = if input == "-" {
-                let stdin = io::stdin();
-                inspect_reader(
-                    stdin.lock(),
-                    input_format.into(),
-                    payload_type.into(),
-                    &net_ctx,
-                    version,
-                )?
-            } else {
-                let file = File::open(&input)?;
-                inspect_reader(
-                    file,
-                    input_format.into(),
-                    payload_type.into(),
-                    &net_ctx,
-                    version,
-                )?
+            let insp = read_and_inspect(&input, input_format, payload_type, &net_ctx, version)?;
+            let report = Report::from_inspection(insp);
+            let rendered = match format {
+                InspectOutputFormat::Human => render_human(&report),
+                InspectOutputFormat::Json => render_json(&report)?,
             };
-
-            match format {
-                OutputFormat::Json => {
-                    let json = serde_json::to_string_pretty(&report).map_err(|e| {
-                        SigncheckXdrError::InvalidInput {
-                            detail: format!("failed to serialize report: {e}"),
-                        }
-                    })?;
-                    println!("{json}");
-                }
-                OutputFormat::Human => {
-                    print_human_report(&report);
-                }
-            }
-            Ok(())
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
         }
+        Commands::Check {
+            input,
+            policy: policy_path,
+            input_format,
+            payload_type,
+            network,
+            network_passphrase,
+            reference_ledger,
+            fail_on_warn,
+            format,
+            out,
+        } => {
+            let policy = Policy::from_file(&policy_path)?;
+            let net_ctx = NetworkContext::resolve(network.map(Into::into), network_passphrase)?;
+            let insp = read_and_inspect(&input, input_format, payload_type, &net_ctx, version)?;
+            let eval = evaluate(
+                &policy,
+                &insp,
+                EvalOptions {
+                    fail_on_warn,
+                    reference_ledger,
+                },
+            )?;
+            let exit_code = match eval.verdict {
+                Verdict::Pass => 0,
+                Verdict::Block => 2,
+            };
+            let report = Report::from_check(insp, eval);
+            let rendered = match format {
+                CheckOutputFormat::Human => render_human(&report),
+                CheckOutputFormat::Json => render_json(&report)?,
+                CheckOutputFormat::Sarif => render_sarif(&report, &input)?,
+            };
+            emit_output(&rendered, out.as_deref())?;
+            Ok(exit_code)
+        }
+        Commands::Policy { command } => match command {
+            PolicyCommands::Validate { file, format } => {
+                let policy = Policy::from_file(&file)?;
+                let rule_count = count_configured_rules(&policy);
+                match format {
+                    InspectOutputFormat::Json => {
+                        let obj = json!({
+                            "valid": true,
+                            "schema_version": policy.schema_version,
+                            "policy_sha256": policy.policy_sha256,
+                            "expected_network": policy.expected_network_alias.map(|a| a.as_str()),
+                            "expected_network_id": policy.expected_network_id,
+                            "configured_rule_count": rule_count,
+                        });
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&obj).map_err(ReportError::from)?
+                        );
+                    }
+                    InspectOutputFormat::Human => {
+                        println!("Policy valid : true");
+                        println!("Schema       : {}", policy.schema_version);
+                        println!("SHA-256      : {}", policy.policy_sha256);
+                        println!(
+                            "Network pin  : {}",
+                            policy.expected_network_id.as_deref().unwrap_or("none")
+                        );
+                        println!("Rules        : {rule_count} configured");
+                    }
+                }
+                Ok(0)
+            }
+        },
     }
 }
 
-fn print_human_report(report: &InspectionReport) {
-    println!(
-        "StellarSigncheck v{} (offline inspect)",
-        report.tool_version
-    );
-    println!("Payload type : {}", report.input.payload_type);
-    if let Some(variant) = &report.input.envelope_variant {
-        println!("Envelope     : {variant}");
-    }
-    println!(
-        "Network      : {}",
-        report
-            .network_context
-            .alias
-            .as_deref()
-            .or(report.network_context.network_id.as_deref())
-            .unwrap_or("none (network-independent Level A)")
-    );
-    if let Some(tx_hash) = &report.input.tx_hash {
-        println!("Tx hash      : {tx_hash}");
+fn read_and_inspect(
+    input: &str,
+    input_format: CliInputFormat,
+    payload_type: CliPayloadType,
+    net_ctx: &NetworkContext,
+    version: &str,
+) -> Result<signcheck_xdr::InspectionReport, SigncheckXdrError> {
+    if input == "-" {
+        let stdin = io::stdin();
+        inspect_reader(
+            stdin.lock(),
+            input_format.into(),
+            payload_type.into(),
+            net_ctx,
+            version,
+        )
     } else {
-        println!("Tx hash      : not_evaluated");
+        let file = File::open(input)?;
+        inspect_reader(
+            file,
+            input_format.into(),
+            payload_type.into(),
+            net_ctx,
+            version,
+        )
     }
-    println!(
-        "Signatures   : {} present (thresholds not verified offline)",
-        report.input.signature_count
-    );
+}
 
-    if let Some(tx) = &report.observations.transaction {
-        println!("Source       : {}", tx.source_account);
-        println!("Fee (stroops): {}", tx.fee_stroops);
-        if let Some(outer) = tx.outer_fee_stroops {
-            println!("Outer fee    : {outer}");
+fn emit_output(content: &str, out: Option<&Path>) -> Result<(), io::Error> {
+    match out {
+        None => {
+            print!("{content}");
+            Ok(())
         }
-        println!("Operations   : {}", tx.operations.len());
-        for op in &tx.operations {
-            println!("  [{}] {}", op.index, op.op_type);
+        Some(path) => write_file_safely(path, content.as_bytes()),
+    }
+}
+
+/// Refuse symlinks and atomically write via a temporary file in the same parent directory.
+fn write_file_safely(target: &Path, bytes: &[u8]) -> Result<(), io::Error> {
+    if let Ok(meta) = fs::symlink_metadata(target) {
+        if meta.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("refusing to overwrite symlink: {}", target.display()),
+            ));
         }
     }
 
-    if let Some(auth) = &report.observations.standalone_auth_entry {
-        println!(
-            "Auth entry   : {} ({})",
-            auth.credentials_type, auth.root_invocation.function_type
-        );
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if !parent.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("parent directory does not exist: {}", parent.display()),
+        ));
     }
 
-    if !report.observations.cap84_addresses.is_empty() {
-        println!(
-            "CAP-84 W...  : {} muxed contract address(es)",
-            report.observations.cap84_addresses.len()
-        );
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("output");
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    let mut tmp_file = None;
+
+    for attempt in 0u32..100 {
+        let candidate = parent.join(format!(".{file_name}.signcheck.{pid}.{attempt}.tmp"));
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            Ok(f) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(f);
+                break;
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
     }
-    if !report.observations.cap85_executables.is_empty() {
-        println!(
-            "CAP-85 ext   : {} external executable reference(s) (unresolved offline)",
-            report.observations.cap85_executables.len()
-        );
+
+    let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+        (Some(p), Some(f)) => (p, f),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "failed to allocate temporary output file",
+            ))
+        }
+    };
+
+    let write_res = tmp_file.write_all(bytes).and_then(|()| tmp_file.sync_all());
+    drop(tmp_file);
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
     }
-    println!("Note         : Soroban authorization trees are not complete execution traces.");
+
+    if let Err(e) = fs::rename(&tmp_path, target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    Ok(())
+}
+
+fn count_configured_rules(policy: &Policy) -> usize {
+    let r = &policy.rules;
+    let mut n = usize::from(policy.expected_network_id.is_some());
+    n += usize::from(r.classic_account_merge.is_some());
+    n += usize::from(r.classic_set_options_signers.is_some());
+    n += usize::from(r.classic_set_options_flags.is_some());
+    n += usize::from(r.classic_change_trust.is_some());
+    n += usize::from(r.classic_clawback.is_some());
+    n += usize::from(r.classic_max_fee.is_some());
+    n += usize::from(r.classic_time_bounds.is_some());
+    n += usize::from(r.soroban_sub_invocations.is_some());
+    n += usize::from(r.soroban_contracts.is_some());
+    n += usize::from(r.soroban_auth_expiration.is_some());
+    n += usize::from(r.soroban_deployments.is_some());
+    n += usize::from(r.soroban_footprint_writes.is_some());
+    n += usize::from(r.cap84_muxed_contracts.is_some());
+    n += usize::from(r.cap85_external_executables.is_some());
+    n
 }
