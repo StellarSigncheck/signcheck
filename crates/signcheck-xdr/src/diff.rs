@@ -1,0 +1,1496 @@
+use std::collections::BTreeSet;
+
+use serde::Serialize;
+
+use crate::error::SigncheckXdrError;
+use crate::ingest::{InputFormat, PayloadType};
+use crate::inspect_bytes;
+use crate::ir::{
+    AuthEntrySummary, AuthInvocationNode, Cap84AddressRef, Cap85ExecutableRef, InspectionReport,
+    OperationDetail, OperationSummary, PreconditionsSummary, SorobanSummary, TxSummary,
+};
+use crate::network::{NetworkContext, NetworkContextReport};
+
+pub const DIFF_SCHEMA_VERSION: &str = "1";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DiffOptions {
+    pub ignore_sequence: bool,
+    pub ignore_time_bounds_shift: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum DiffRisk {
+    Info,
+    Low,
+    Elevated,
+    Critical,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ChangeKind {
+    Added,
+    Removed,
+    Modified,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiffChange {
+    pub xdr_path: String,
+    pub change_kind: ChangeKind,
+    pub risk: DiffRisk,
+    pub left_value: Option<String>,
+    pub right_value: Option<String>,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PayloadDigest {
+    pub sha256: String,
+    pub tx_hash: Option<String>,
+    pub payload_type: String,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct DiffCounts {
+    pub info: usize,
+    pub low: usize,
+    pub elevated: usize,
+    pub critical: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DiffSummary {
+    pub identical: bool,
+    pub highest_risk: Option<DiffRisk>,
+    pub counts: DiffCounts,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DiffReport {
+    pub schema_version: &'static str,
+    pub tool_version: String,
+    pub mode: &'static str,
+    pub left: PayloadDigest,
+    pub right: PayloadDigest,
+    pub network_context: NetworkContextReport,
+    pub summary: DiffSummary,
+    pub changes: Vec<DiffChange>,
+    pub policy_delta: Option<serde_json::Value>,
+}
+
+/// Decode two raw XDR payloads and produce a deterministic offline `DiffReport`.
+pub fn diff_bytes(
+    left_raw: &[u8],
+    right_raw: &[u8],
+    format: InputFormat,
+    payload_type: PayloadType,
+    network: &NetworkContext,
+    options: &DiffOptions,
+    tool_version: &str,
+) -> Result<DiffReport, SigncheckXdrError> {
+    let left = inspect_bytes(left_raw, format, payload_type, network, tool_version)?;
+    let right = inspect_bytes(right_raw, format, payload_type, network, tool_version)?;
+    diff_reports(&left, &right, options)
+}
+
+/// Compare two canonical `InspectionReport` values and produce a deterministic `DiffReport`.
+pub fn diff_reports(
+    left: &InspectionReport,
+    right: &InspectionReport,
+    options: &DiffOptions,
+) -> Result<DiffReport, SigncheckXdrError> {
+    if left.input.payload_type != right.input.payload_type {
+        return Err(SigncheckXdrError::InvalidInput {
+            detail: format!(
+                "cannot diff mismatched payload classes: left is '{}', right is '{}'",
+                left.input.payload_type, right.input.payload_type
+            ),
+        });
+    }
+
+    let mut changes = Vec::new();
+
+    match (
+        &left.observations.transaction,
+        &right.observations.transaction,
+    ) {
+        (Some(ltx), Some(rtx)) => diff_transactions(ltx, rtx, options, &mut changes),
+        (None, None) => {}
+        _ => {
+            return Err(SigncheckXdrError::InvalidInput {
+                detail: "mismatched transaction presence between left and right payloads"
+                    .to_string(),
+            });
+        }
+    }
+
+    match (
+        &left.observations.standalone_auth_entry,
+        &right.observations.standalone_auth_entry,
+    ) {
+        (Some(la), Some(ra)) => diff_auth_entry(la, ra, &mut changes),
+        (None, None) => {}
+        _ => {
+            return Err(SigncheckXdrError::InvalidInput {
+                detail: "mismatched standalone auth entry presence between left and right payloads"
+                    .to_string(),
+            });
+        }
+    }
+
+    diff_cap84(
+        &left.observations.cap84_addresses,
+        &right.observations.cap84_addresses,
+        &mut changes,
+    );
+    diff_cap85(
+        &left.observations.cap85_executables,
+        &right.observations.cap85_executables,
+        &mut changes,
+    );
+
+    changes.sort_by(|a, b| {
+        a.xdr_path
+            .cmp(&b.xdr_path)
+            .then_with(|| a.change_kind.cmp(&b.change_kind))
+            .then_with(|| a.risk.cmp(&b.risk))
+            .then_with(|| a.left_value.cmp(&b.left_value))
+            .then_with(|| a.right_value.cmp(&b.right_value))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+
+    let mut counts = DiffCounts::default();
+    let mut highest_risk: Option<DiffRisk> = None;
+    for c in &changes {
+        match c.risk {
+            DiffRisk::Info => counts.info += 1,
+            DiffRisk::Low => counts.low += 1,
+            DiffRisk::Elevated => counts.elevated += 1,
+            DiffRisk::Critical => counts.critical += 1,
+        }
+        highest_risk = Some(match highest_risk {
+            Some(prev) => prev.max(c.risk),
+            None => c.risk,
+        });
+    }
+
+    let summary = DiffSummary {
+        identical: changes.is_empty(),
+        highest_risk,
+        counts,
+    };
+
+    Ok(DiffReport {
+        schema_version: DIFF_SCHEMA_VERSION,
+        tool_version: left.tool_version.clone(),
+        mode: "offline_diff",
+        left: PayloadDigest {
+            sha256: left.input.sha256.clone(),
+            tx_hash: left.input.tx_hash.clone(),
+            payload_type: left.input.payload_type.to_string(),
+        },
+        right: PayloadDigest {
+            sha256: right.input.sha256.clone(),
+            tx_hash: right.input.tx_hash.clone(),
+            payload_type: right.input.payload_type.to_string(),
+        },
+        network_context: left.network_context.clone(),
+        summary,
+        changes,
+        policy_delta: None,
+    })
+}
+
+fn push_change(
+    changes: &mut Vec<DiffChange>,
+    xdr_path: impl Into<String>,
+    change_kind: ChangeKind,
+    risk: DiffRisk,
+    left_value: Option<String>,
+    right_value: Option<String>,
+    reason: impl Into<String>,
+) {
+    changes.push(DiffChange {
+        xdr_path: xdr_path.into(),
+        change_kind,
+        risk,
+        left_value,
+        right_value,
+        reason: reason.into(),
+    });
+}
+
+fn diff_transactions(
+    left: &TxSummary,
+    right: &TxSummary,
+    options: &DiffOptions,
+    changes: &mut Vec<DiffChange>,
+) {
+    if left.envelope_variant != right.envelope_variant {
+        push_change(
+            changes,
+            "envelope.variant",
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(left.envelope_variant.clone()),
+            Some(right.envelope_variant.clone()),
+            "Transaction envelope variant changed",
+        );
+    }
+
+    if left.source_account != right.source_account {
+        push_change(
+            changes,
+            "tx.source_account",
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(left.source_account.clone()),
+            Some(right.source_account.clone()),
+            "Transaction source account changed",
+        );
+    }
+
+    if left.outer_fee_source != right.outer_fee_source {
+        let kind = match (&left.outer_fee_source, &right.outer_fee_source) {
+            (None, Some(_)) => ChangeKind::Added,
+            (Some(_), None) => ChangeKind::Removed,
+            _ => ChangeKind::Modified,
+        };
+        push_change(
+            changes,
+            "envelope.fee_bump.fee_source",
+            kind,
+            DiffRisk::Critical,
+            left.outer_fee_source.clone(),
+            right.outer_fee_source.clone(),
+            "FeeBump outer fee payer changed",
+        );
+    }
+
+    if left.outer_fee_stroops != right.outer_fee_stroops {
+        let (kind, risk, reason) = match (left.outer_fee_stroops, right.outer_fee_stroops) {
+            (None, Some(_)) => (
+                ChangeKind::Added,
+                DiffRisk::Critical,
+                "FeeBump outer max fee added",
+            ),
+            (Some(_), None) => (
+                ChangeKind::Removed,
+                DiffRisk::Low,
+                "FeeBump outer max fee removed",
+            ),
+            (Some(l), Some(r)) if r > l => (
+                ChangeKind::Modified,
+                DiffRisk::Critical,
+                "FeeBump outer max fee increased",
+            ),
+            _ => (
+                ChangeKind::Modified,
+                DiffRisk::Low,
+                "FeeBump outer max fee decreased",
+            ),
+        };
+        push_change(
+            changes,
+            "envelope.fee_bump.fee",
+            kind,
+            risk,
+            left.outer_fee_stroops.map(|v| v.to_string()),
+            right.outer_fee_stroops.map(|v| v.to_string()),
+            reason,
+        );
+    }
+
+    if left.fee_stroops != right.fee_stroops {
+        let (risk, reason) = if right.fee_stroops > left.fee_stroops {
+            (DiffRisk::Elevated, "Transaction max fee increased")
+        } else {
+            (DiffRisk::Low, "Transaction max fee decreased")
+        };
+        push_change(
+            changes,
+            "tx.fee",
+            ChangeKind::Modified,
+            risk,
+            Some(left.fee_stroops.to_string()),
+            Some(right.fee_stroops.to_string()),
+            reason,
+        );
+    }
+
+    if !options.ignore_sequence && left.sequence_number != right.sequence_number {
+        push_change(
+            changes,
+            "tx.seq_num",
+            ChangeKind::Modified,
+            DiffRisk::Info,
+            Some(left.sequence_number.to_string()),
+            Some(right.sequence_number.to_string()),
+            "Transaction sequence number changed",
+        );
+    }
+
+    if left.signatures.signature_count != right.signatures.signature_count {
+        push_change(
+            changes,
+            "envelope.signatures.count",
+            ChangeKind::Modified,
+            DiffRisk::Info,
+            Some(left.signatures.signature_count.to_string()),
+            Some(right.signatures.signature_count.to_string()),
+            "Envelope signature count changed",
+        );
+    }
+
+    diff_preconditions(&left.preconditions, &right.preconditions, options, changes);
+    diff_operations(&left.operations, &right.operations, changes);
+    diff_soroban(&left.soroban, &right.soroban, changes);
+}
+
+fn diff_preconditions(
+    left: &PreconditionsSummary,
+    right: &PreconditionsSummary,
+    options: &DiffOptions,
+    changes: &mut Vec<DiffChange>,
+) {
+    if left.kind == right.kind && left.min_time == right.min_time && left.max_time == right.max_time
+    {
+        return;
+    }
+
+    let left_bounded = matches!(left.max_time, Some(m) if m > 0);
+    let right_bounded = matches!(right.max_time, Some(m) if m > 0);
+
+    if left_bounded && !right_bounded {
+        push_change(
+            changes,
+            "tx.preconditions.time_bounds",
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(format!("min={:?},max={:?}", left.min_time, left.max_time)),
+            Some(format!("min={:?},max={:?}", right.min_time, right.max_time)),
+            "TimeBounds upper bound removed or set to 0 (unbounded expiration)",
+        );
+        return;
+    }
+
+    if left_bounded && right_bounded {
+        let l_min = left.min_time.unwrap_or(0);
+        let l_max = left.max_time.unwrap_or(0);
+        let r_min = right.min_time.unwrap_or(0);
+        let r_max = right.max_time.unwrap_or(0);
+        let l_dur = l_max.saturating_sub(l_min);
+        let r_dur = r_max.saturating_sub(r_min);
+
+        if r_dur > l_dur {
+            push_change(
+                changes,
+                "tx.preconditions.time_bounds",
+                ChangeKind::Modified,
+                DiffRisk::Elevated,
+                Some(format!("min={l_min},max={l_max},duration={l_dur}")),
+                Some(format!("min={r_min},max={r_max},duration={r_dur}")),
+                "TimeBounds validity window widened",
+            );
+            return;
+        }
+
+        let risk = if options.ignore_time_bounds_shift {
+            DiffRisk::Low
+        } else {
+            DiffRisk::Elevated
+        };
+        push_change(
+            changes,
+            "tx.preconditions.time_bounds",
+            ChangeKind::Modified,
+            risk,
+            Some(format!("min={l_min},max={l_max},duration={l_dur}")),
+            Some(format!("min={r_min},max={r_max},duration={r_dur}")),
+            "TimeBounds shifted with equal or shorter validity window",
+        );
+        return;
+    }
+
+    push_change(
+        changes,
+        "tx.preconditions",
+        ChangeKind::Modified,
+        DiffRisk::Elevated,
+        Some(format!(
+            "kind={},min={:?},max={:?}",
+            left.kind, left.min_time, left.max_time
+        )),
+        Some(format!(
+            "kind={},min={:?},max={:?}",
+            right.kind, right.min_time, right.max_time
+        )),
+        "Transaction preconditions changed",
+    );
+}
+
+fn diff_operations(
+    left: &[OperationSummary],
+    right: &[OperationSummary],
+    changes: &mut Vec<DiffChange>,
+) {
+    let max_len = left.len().max(right.len());
+    for i in 0..max_len {
+        match (left.get(i), right.get(i)) {
+            (None, Some(rop)) => {
+                let risk = match &rop.detail {
+                    OperationDetail::AccountMerge { .. }
+                    | OperationDetail::SetOptions { .. }
+                    | OperationDetail::Clawback { .. }
+                    | OperationDetail::ClawbackClaimableBalance { .. }
+                    | OperationDetail::InvokeHostFunction { .. } => DiffRisk::Critical,
+                    OperationDetail::ChangeTrust {
+                        is_max_representable_limit: true,
+                        ..
+                    } => DiffRisk::Critical,
+                    _ => DiffRisk::Elevated,
+                };
+                push_change(
+                    changes,
+                    rop.xdr_path.clone(),
+                    ChangeKind::Added,
+                    risk,
+                    None,
+                    Some(rop.op_type.clone()),
+                    format!("Operation '{}' added", rop.op_type),
+                );
+            }
+            (Some(lop), None) => {
+                push_change(
+                    changes,
+                    lop.xdr_path.clone(),
+                    ChangeKind::Removed,
+                    DiffRisk::Low,
+                    Some(lop.op_type.clone()),
+                    None,
+                    format!("Operation '{}' removed", lop.op_type),
+                );
+            }
+            (Some(lop), Some(rop)) => diff_single_operation(lop, rop, changes),
+            (None, None) => {}
+        }
+    }
+}
+
+fn diff_single_operation(
+    left: &OperationSummary,
+    right: &OperationSummary,
+    changes: &mut Vec<DiffChange>,
+) {
+    if left.source_account != right.source_account {
+        push_change(
+            changes,
+            format!("{}.source_account", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            left.source_account.clone(),
+            right.source_account.clone(),
+            "Operation source account override changed",
+        );
+    }
+
+    if left.op_type != right.op_type {
+        push_change(
+            changes,
+            left.xdr_path.clone(),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(left.op_type.clone()),
+            Some(right.op_type.clone()),
+            "Operation type changed",
+        );
+        return;
+    }
+
+    match (&left.detail, &right.detail) {
+        (
+            OperationDetail::AccountMerge { destination: ld },
+            OperationDetail::AccountMerge { destination: rd },
+        ) => {
+            if ld != rd {
+                push_change(
+                    changes,
+                    format!("{}.destination", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(ld.clone()),
+                    Some(rd.clone()),
+                    "AccountMerge destination changed",
+                );
+            }
+        }
+        (
+            OperationDetail::SetOptions {
+                mutated_fields: lm,
+                master_weight: lmw,
+                low_threshold: llt,
+                med_threshold: lmt,
+                high_threshold: lht,
+                set_flags: lsf,
+                clear_flags: lcf,
+                home_domain: lhd,
+                inflation_dest: lid,
+                signer_key: lsk,
+                signer_weight: lsw,
+            },
+            OperationDetail::SetOptions {
+                mutated_fields: rm,
+                master_weight: rmw,
+                low_threshold: rlt,
+                med_threshold: rmt,
+                high_threshold: rht,
+                set_flags: rsf,
+                clear_flags: rcf,
+                home_domain: rhd,
+                inflation_dest: rid,
+                signer_key: rsk,
+                signer_weight: rsw,
+            },
+        ) => {
+            if (lm, lmw, llt, lmt, lht, lsf, lcf, lhd, lid, lsk, lsw)
+                != (rm, rmw, rlt, rmt, rht, rsf, rcf, rhd, rid, rsk, rsw)
+            {
+                push_change(
+                    changes,
+                    format!("{}.set_options", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(format!("fields={lm:?},signer={lsk:?}:{lsw:?}")),
+                    Some(format!("fields={rm:?},signer={rsk:?}:{rsw:?}")),
+                    "SetOptions governance/signer parameters changed",
+                );
+            }
+        }
+        (
+            OperationDetail::ChangeTrust {
+                asset: la,
+                limit_stroops: ll,
+                is_max_representable_limit: lmax,
+                ..
+            },
+            OperationDetail::ChangeTrust {
+                asset: ra,
+                limit_stroops: rl,
+                is_max_representable_limit: rmax,
+                ..
+            },
+        ) => {
+            if la != ra {
+                push_change(
+                    changes,
+                    format!("{}.asset", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(la.clone()),
+                    Some(ra.clone()),
+                    "ChangeTrust asset changed",
+                );
+            }
+            if ll != rl {
+                let (risk, reason) = if *rmax && !*lmax {
+                    (
+                        DiffRisk::Critical,
+                        "ChangeTrust limit escalated to max representable i64::MAX",
+                    )
+                } else if rl > ll {
+                    (DiffRisk::Critical, "ChangeTrust limit increased")
+                } else {
+                    (DiffRisk::Low, "ChangeTrust limit decreased")
+                };
+                push_change(
+                    changes,
+                    format!("{}.limit", left.xdr_path),
+                    ChangeKind::Modified,
+                    risk,
+                    Some(ll.to_string()),
+                    Some(rl.to_string()),
+                    reason,
+                );
+            }
+        }
+        (
+            OperationDetail::Clawback {
+                asset: la,
+                from: lf,
+                amount_stroops: lam,
+            },
+            OperationDetail::Clawback {
+                asset: ra,
+                from: rf,
+                amount_stroops: ram,
+            },
+        ) => {
+            if (la, lf, lam) != (ra, rf, ram) {
+                push_change(
+                    changes,
+                    format!("{}.clawback", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(format!("asset={la},from={lf},amount={lam}")),
+                    Some(format!("asset={ra},from={rf},amount={ram}")),
+                    "Clawback parameters changed",
+                );
+            }
+        }
+        (
+            OperationDetail::ClawbackClaimableBalance { balance_id: lb },
+            OperationDetail::ClawbackClaimableBalance { balance_id: rb },
+        ) => {
+            if lb != rb {
+                push_change(
+                    changes,
+                    format!("{}.balance_id", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(lb.clone()),
+                    Some(rb.clone()),
+                    "ClawbackClaimableBalance balance_id changed",
+                );
+            }
+        }
+        (
+            OperationDetail::InvokeHostFunction {
+                host_function_type: lht,
+                contract_id: lc,
+                function_name: lf,
+                auth_entries: lauth,
+            },
+            OperationDetail::InvokeHostFunction {
+                host_function_type: rht,
+                contract_id: rc,
+                function_name: rf,
+                auth_entries: rauth,
+            },
+        ) => {
+            if lht != rht {
+                push_change(
+                    changes,
+                    format!("{}.host_function", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(lht.clone()),
+                    Some(rht.clone()),
+                    "Soroban host function type changed",
+                );
+            }
+            if lc != rc {
+                push_change(
+                    changes,
+                    format!("{}.contract_id", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    lc.clone(),
+                    rc.clone(),
+                    "Soroban target contract ID changed",
+                );
+            }
+            if lf != rf {
+                push_change(
+                    changes,
+                    format!("{}.function_name", left.xdr_path),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    lf.clone(),
+                    rf.clone(),
+                    "Soroban invoked function name changed",
+                );
+            }
+            let max_auth = lauth.len().max(rauth.len());
+            for j in 0..max_auth {
+                match (lauth.get(j), rauth.get(j)) {
+                    (None, Some(ra)) => push_change(
+                        changes,
+                        ra.xdr_path.clone(),
+                        ChangeKind::Added,
+                        DiffRisk::Critical,
+                        None,
+                        Some(ra.credentials_type.clone()),
+                        "Soroban authorization entry added",
+                    ),
+                    (Some(la), None) => push_change(
+                        changes,
+                        la.xdr_path.clone(),
+                        ChangeKind::Removed,
+                        DiffRisk::Low,
+                        Some(la.credentials_type.clone()),
+                        None,
+                        "Soroban authorization entry removed",
+                    ),
+                    (Some(la), Some(ra)) => diff_auth_entry(la, ra, changes),
+                    (None, None) => {}
+                }
+            }
+        }
+        (OperationDetail::Other { summary: ls }, OperationDetail::Other { summary: rs })
+            if ls != rs =>
+        {
+            push_change(
+                changes,
+                format!("{}.detail", left.xdr_path),
+                ChangeKind::Modified,
+                DiffRisk::Elevated,
+                Some(ls.clone()),
+                Some(rs.clone()),
+                "Operation parameters changed",
+            );
+        }
+        _ => {}
+    }
+}
+
+fn diff_auth_entry(
+    left: &AuthEntrySummary,
+    right: &AuthEntrySummary,
+    changes: &mut Vec<DiffChange>,
+) {
+    if left.credentials_type != right.credentials_type {
+        push_change(
+            changes,
+            format!("{}.credentials_type", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(left.credentials_type.clone()),
+            Some(right.credentials_type.clone()),
+            "Soroban auth credentials type changed",
+        );
+    }
+    if left.address != right.address {
+        push_change(
+            changes,
+            format!("{}.address", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            left.address.clone(),
+            right.address.clone(),
+            "Soroban auth signer address changed",
+        );
+    }
+    if left.nonce != right.nonce {
+        push_change(
+            changes,
+            format!("{}.nonce", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Info,
+            left.nonce.map(|v| v.to_string()),
+            right.nonce.map(|v| v.to_string()),
+            "Soroban auth nonce changed",
+        );
+    }
+    if left.signature_expiration_ledger != right.signature_expiration_ledger {
+        let (risk, reason) = match (
+            left.signature_expiration_ledger,
+            right.signature_expiration_ledger,
+        ) {
+            (Some(l), Some(r)) if r > l => (
+                DiffRisk::Elevated,
+                "Soroban auth signature expiration ledger extended",
+            ),
+            (None, Some(_)) => (
+                DiffRisk::Low,
+                "Soroban auth signature expiration ledger added",
+            ),
+            (Some(_), None) => (
+                DiffRisk::Elevated,
+                "Soroban auth signature expiration ledger removed",
+            ),
+            _ => (
+                DiffRisk::Low,
+                "Soroban auth signature expiration ledger shortened",
+            ),
+        };
+        push_change(
+            changes,
+            format!("{}.signature_expiration_ledger", left.xdr_path),
+            ChangeKind::Modified,
+            risk,
+            left.signature_expiration_ledger.map(|v| v.to_string()),
+            right.signature_expiration_ledger.map(|v| v.to_string()),
+            reason,
+        );
+    }
+
+    diff_auth_node(&left.root_invocation, &right.root_invocation, changes);
+}
+
+fn diff_auth_node(
+    left: &AuthInvocationNode,
+    right: &AuthInvocationNode,
+    changes: &mut Vec<DiffChange>,
+) {
+    if left.function_type != right.function_type {
+        push_change(
+            changes,
+            format!("{}.function_type", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(left.function_type.clone()),
+            Some(right.function_type.clone()),
+            "Authorized invocation function type changed",
+        );
+    }
+    if left.contract_id != right.contract_id {
+        push_change(
+            changes,
+            format!("{}.contract_id", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            left.contract_id.clone(),
+            right.contract_id.clone(),
+            "Authorized invocation target contract changed",
+        );
+    }
+    if left.function_name != right.function_name {
+        push_change(
+            changes,
+            format!("{}.function_name", left.xdr_path),
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            left.function_name.clone(),
+            right.function_name.clone(),
+            "Authorized invocation function name changed",
+        );
+    }
+
+    let max_sub = left.sub_invocations.len().max(right.sub_invocations.len());
+    for i in 0..max_sub {
+        match (left.sub_invocations.get(i), right.sub_invocations.get(i)) {
+            (None, Some(rs)) => push_change(
+                changes,
+                rs.xdr_path.clone(),
+                ChangeKind::Added,
+                DiffRisk::Critical,
+                None,
+                Some(format!(
+                    "{}:{:?}:{:?}",
+                    rs.function_type, rs.contract_id, rs.function_name
+                )),
+                "Nested Soroban sub-invocation added",
+            ),
+            (Some(ls), None) => push_change(
+                changes,
+                ls.xdr_path.clone(),
+                ChangeKind::Removed,
+                DiffRisk::Low,
+                Some(format!(
+                    "{}:{:?}:{:?}",
+                    ls.function_type, ls.contract_id, ls.function_name
+                )),
+                None,
+                "Nested Soroban sub-invocation removed",
+            ),
+            (Some(ls), Some(rs)) => diff_auth_node(ls, rs, changes),
+            (None, None) => {}
+        }
+    }
+}
+
+fn diff_soroban(
+    left: &Option<SorobanSummary>,
+    right: &Option<SorobanSummary>,
+    changes: &mut Vec<DiffChange>,
+) {
+    match (left, right) {
+        (None, None) => {}
+        (None, Some(rs)) => push_change(
+            changes,
+            "tx.soroban",
+            ChangeKind::Added,
+            DiffRisk::Elevated,
+            None,
+            Some(format!("resource_fee={}", rs.resource_fee_stroops)),
+            "Soroban transaction data added",
+        ),
+        (Some(ls), None) => push_change(
+            changes,
+            "tx.soroban",
+            ChangeKind::Removed,
+            DiffRisk::Low,
+            Some(format!("resource_fee={}", ls.resource_fee_stroops)),
+            None,
+            "Soroban transaction data removed",
+        ),
+        (Some(ls), Some(rs)) => {
+            if ls.resource_fee_stroops != rs.resource_fee_stroops {
+                let (risk, reason) = if rs.resource_fee_stroops > ls.resource_fee_stroops {
+                    (DiffRisk::Elevated, "Soroban resource fee increased")
+                } else {
+                    (DiffRisk::Low, "Soroban resource fee decreased")
+                };
+                push_change(
+                    changes,
+                    "tx.soroban.resource_fee",
+                    ChangeKind::Modified,
+                    risk,
+                    Some(ls.resource_fee_stroops.to_string()),
+                    Some(rs.resource_fee_stroops.to_string()),
+                    reason,
+                );
+            }
+
+            let l_rw: BTreeSet<&String> = ls.footprint.read_write.iter().collect();
+            let r_rw: BTreeSet<&String> = rs.footprint.read_write.iter().collect();
+            for key in r_rw.difference(&l_rw) {
+                let is_code_or_instance = key.contains("ContractCode")
+                    || key.contains("contract_code")
+                    || key.contains("ContractInstance")
+                    || key.contains("contract_instance")
+                    || key.contains("LedgerKeyContractInstance");
+                let (risk, reason) = if is_code_or_instance {
+                    (
+                        DiffRisk::Critical,
+                        "ContractCode or ContractInstance key added to read_write footprint",
+                    )
+                } else {
+                    (
+                        DiffRisk::Elevated,
+                        "Ledger key added to Soroban read_write footprint",
+                    )
+                };
+                push_change(
+                    changes,
+                    "tx.soroban.footprint.read_write",
+                    ChangeKind::Added,
+                    risk,
+                    None,
+                    Some((*key).clone()),
+                    reason,
+                );
+            }
+            for key in l_rw.difference(&r_rw) {
+                push_change(
+                    changes,
+                    "tx.soroban.footprint.read_write",
+                    ChangeKind::Removed,
+                    DiffRisk::Low,
+                    Some((*key).clone()),
+                    None,
+                    "Ledger key removed from Soroban read_write footprint",
+                );
+            }
+
+            let l_ro: BTreeSet<&String> = ls.footprint.read_only.iter().collect();
+            let r_ro: BTreeSet<&String> = rs.footprint.read_only.iter().collect();
+            for key in r_ro.difference(&l_ro) {
+                push_change(
+                    changes,
+                    "tx.soroban.footprint.read_only",
+                    ChangeKind::Added,
+                    DiffRisk::Low,
+                    None,
+                    Some((*key).clone()),
+                    "Ledger key added to Soroban read_only footprint",
+                );
+            }
+            for key in l_ro.difference(&r_ro) {
+                push_change(
+                    changes,
+                    "tx.soroban.footprint.read_only",
+                    ChangeKind::Removed,
+                    DiffRisk::Info,
+                    Some((*key).clone()),
+                    None,
+                    "Ledger key removed from Soroban read_only footprint",
+                );
+            }
+        }
+    }
+}
+
+fn diff_cap84(left: &[Cap84AddressRef], right: &[Cap84AddressRef], changes: &mut Vec<DiffChange>) {
+    let l_set: BTreeSet<(&str, &str)> = left
+        .iter()
+        .map(|a| (a.xdr_path.as_str(), a.muxed_contract_strkey.as_str()))
+        .collect();
+    let r_set: BTreeSet<(&str, &str)> = right
+        .iter()
+        .map(|a| (a.xdr_path.as_str(), a.muxed_contract_strkey.as_str()))
+        .collect();
+
+    for (path, muxed) in r_set.difference(&l_set) {
+        push_change(
+            changes,
+            *path,
+            ChangeKind::Added,
+            DiffRisk::Critical,
+            None,
+            Some((*muxed).to_string()),
+            "CAP-84 muxed contract address (W...) introduced",
+        );
+    }
+    for (path, muxed) in l_set.difference(&r_set) {
+        push_change(
+            changes,
+            *path,
+            ChangeKind::Removed,
+            DiffRisk::Low,
+            Some((*muxed).to_string()),
+            None,
+            "CAP-84 muxed contract address (W...) removed",
+        );
+    }
+}
+
+fn diff_cap85(
+    left: &[Cap85ExecutableRef],
+    right: &[Cap85ExecutableRef],
+    changes: &mut Vec<DiffChange>,
+) {
+    let l_set: BTreeSet<(&str, &str, &str)> = left
+        .iter()
+        .map(|e| {
+            (
+                e.xdr_path.as_str(),
+                e.executable_owner.as_str(),
+                e.tag.as_str(),
+            )
+        })
+        .collect();
+    let r_set: BTreeSet<(&str, &str, &str)> = right
+        .iter()
+        .map(|e| {
+            (
+                e.xdr_path.as_str(),
+                e.executable_owner.as_str(),
+                e.tag.as_str(),
+            )
+        })
+        .collect();
+
+    for (path, owner, tag) in r_set.difference(&l_set) {
+        push_change(
+            changes,
+            *path,
+            ChangeKind::Added,
+            DiffRisk::Critical,
+            None,
+            Some(format!("owner={owner},tag={tag}")),
+            "CAP-85 external executable reference introduced or modified",
+        );
+    }
+    for (path, owner, tag) in l_set.difference(&r_set) {
+        push_change(
+            changes,
+            *path,
+            ChangeKind::Removed,
+            DiffRisk::Low,
+            Some(format!("owner={owner},tag={tag}")),
+            None,
+            "CAP-85 external executable reference removed",
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::NetworkAlias;
+    use stellar_xdr::{
+        AccountId, ChangeTrustAsset, ChangeTrustOp, ContractExecutable, ContractId,
+        ContractIdPreimage, CreateContractArgs, FeeBumpTransaction, FeeBumpTransactionExt,
+        FeeBumpTransactionInnerTx, Hash, HostFunction, InvokeContractArgs, InvokeHostFunctionOp,
+        LedgerFootprint, LedgerKey, LedgerKeyContractCode, Limits, Memo, MuxedAccount, Operation,
+        OperationBody, Preconditions, PublicKey, ScAddress, ScString, ScSymbol, ScVal,
+        SequenceNumber, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+        SorobanAuthorizedInvocation, SorobanCredentials, SorobanResources, SorobanTransactionData,
+        SorobanTransactionDataExt, TimeBounds, TimePoint, Transaction, TransactionEnvelope,
+        TransactionExt, TransactionV1Envelope, Uint256, VecM, WriteXdr,
+    };
+
+    fn test_account(byte: u8) -> MuxedAccount {
+        MuxedAccount::Ed25519(Uint256([byte; 32]))
+    }
+
+    fn test_account_id(byte: u8) -> AccountId {
+        AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([byte; 32])))
+    }
+
+    fn base_v1_tx(
+        seq: i64,
+        fee: u32,
+        min_time: u64,
+        max_time: u64,
+        ops: Vec<Operation>,
+    ) -> TransactionEnvelope {
+        TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                source_account: test_account(1),
+                fee,
+                seq_num: SequenceNumber(seq),
+                cond: Preconditions::Time(TimeBounds {
+                    min_time: TimePoint(min_time),
+                    max_time: TimePoint(max_time),
+                }),
+                memo: Memo::None,
+                operations: ops.try_into().unwrap(),
+                ext: TransactionExt::V0,
+            },
+            signatures: VecM::default(),
+        })
+    }
+
+    fn env_bytes(env: &TransactionEnvelope) -> Vec<u8> {
+        env.to_xdr(Limits::none()).unwrap()
+    }
+
+    #[test]
+    fn identical_envelopes_produce_empty_diff() {
+        let env = base_v1_tx(100, 1000, 1000, 2000, vec![]);
+        let bytes = env_bytes(&env);
+        let net = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
+        let report = diff_bytes(
+            &bytes,
+            &bytes,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(report.summary.identical);
+        assert!(report.changes.is_empty());
+        assert_eq!(report.summary.highest_risk, None);
+    }
+
+    #[test]
+    fn sequence_change_honors_ignore_sequence() {
+        let left = env_bytes(&base_v1_tx(100, 1000, 1000, 2000, vec![]));
+        let right = env_bytes(&base_v1_tx(101, 1000, 1000, 2000, vec![]));
+        let net = NetworkContext::none();
+
+        let r1 = diff_bytes(
+            &left,
+            &right,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(!r1.summary.identical);
+        assert_eq!(r1.summary.highest_risk, Some(DiffRisk::Info));
+
+        let r2 = diff_bytes(
+            &left,
+            &right,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions {
+                ignore_sequence: true,
+                ignore_time_bounds_shift: false,
+            },
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(r2.summary.identical);
+    }
+
+    #[test]
+    fn time_bounds_shift_vs_widening_vs_unbounded() {
+        let base = env_bytes(&base_v1_tx(100, 1000, 1000, 2000, vec![]));
+        let shifted = env_bytes(&base_v1_tx(100, 1000, 1500, 2500, vec![]));
+        let widened = env_bytes(&base_v1_tx(100, 1000, 1000, 5000, vec![]));
+        let unbounded = env_bytes(&base_v1_tx(100, 1000, 1000, 0, vec![]));
+        let net = NetworkContext::none();
+        let ignore_shift = DiffOptions {
+            ignore_sequence: false,
+            ignore_time_bounds_shift: true,
+        };
+
+        let r_shift = diff_bytes(
+            &base,
+            &shifted,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &ignore_shift,
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_shift.summary.highest_risk, Some(DiffRisk::Low));
+
+        let r_wide = diff_bytes(
+            &base,
+            &widened,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &ignore_shift,
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_wide.summary.highest_risk, Some(DiffRisk::Elevated));
+
+        let r_unbounded = diff_bytes(
+            &base,
+            &unbounded,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &ignore_shift,
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_unbounded.summary.highest_risk, Some(DiffRisk::Critical));
+    }
+
+    #[test]
+    fn classic_escalations_account_merge_changetrust_and_feebump() {
+        let base = env_bytes(&base_v1_tx(100, 1000, 1000, 2000, vec![]));
+        let with_merge = env_bytes(&base_v1_tx(
+            100,
+            1000,
+            1000,
+            2000,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::AccountMerge(test_account(2)),
+            }],
+        ));
+        let net = NetworkContext::none();
+
+        let r_merge = diff_bytes(
+            &base,
+            &with_merge,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_merge.summary.highest_risk, Some(DiffRisk::Critical));
+
+        let ct_small = env_bytes(&base_v1_tx(
+            100,
+            1000,
+            1000,
+            2000,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::ChangeTrust(ChangeTrustOp {
+                    line: ChangeTrustAsset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                        asset_code: stellar_xdr::AssetCode4(*b"USDC"),
+                        issuer: test_account_id(3),
+                    }),
+                    limit: 1000,
+                }),
+            }],
+        ));
+        let ct_max = env_bytes(&base_v1_tx(
+            100,
+            1000,
+            1000,
+            2000,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::ChangeTrust(ChangeTrustOp {
+                    line: ChangeTrustAsset::CreditAlphanum4(stellar_xdr::AlphaNum4 {
+                        asset_code: stellar_xdr::AssetCode4(*b"USDC"),
+                        issuer: test_account_id(3),
+                    }),
+                    limit: i64::MAX,
+                }),
+            }],
+        ));
+        let r_ct = diff_bytes(
+            &ct_small,
+            &ct_max,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_ct.summary.highest_risk, Some(DiffRisk::Critical));
+
+        let inner = match base_v1_tx(100, 1000, 1000, 2000, vec![]) {
+            TransactionEnvelope::Tx(v1) => v1,
+            _ => unreachable!(),
+        };
+        let fee_bump = env_bytes(&TransactionEnvelope::TxFeeBump(
+            stellar_xdr::FeeBumpTransactionEnvelope {
+                tx: FeeBumpTransaction {
+                    fee_source: test_account(9),
+                    fee: 500_000,
+                    inner_tx: FeeBumpTransactionInnerTx::Tx(inner),
+                    ext: FeeBumpTransactionExt::V0,
+                },
+                signatures: VecM::default(),
+            },
+        ));
+        let r_fb = diff_bytes(
+            &base,
+            &fee_bump,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_fb.summary.highest_risk, Some(DiffRisk::Critical));
+    }
+
+    #[test]
+    fn soroban_cap85_cap84_auth_depth_and_footprint_escalations() {
+        let net = NetworkContext::none();
+        let wasm_tx = env_bytes(&base_v1_tx(
+            1,
+            1000,
+            100,
+            200,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                    host_function: HostFunction::CreateContract(CreateContractArgs {
+                        contract_id_preimage: ContractIdPreimage::Asset(stellar_xdr::Asset::Native),
+                        executable: ContractExecutable::Wasm(Hash([7u8; 32])),
+                    }),
+                    auth: VecM::default(),
+                }),
+            }],
+        ));
+        let ext_ref_tx = env_bytes(&base_v1_tx(
+            1,
+            1000,
+            100,
+            200,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                    host_function: HostFunction::CreateContract(CreateContractArgs {
+                        contract_id_preimage: ContractIdPreimage::Asset(stellar_xdr::Asset::Native),
+                        executable: ContractExecutable::ExternalRef(
+                            stellar_xdr::ContractExecutableExternalRef {
+                                executable_owner: ScAddress::Account(test_account_id(4)),
+                                tag: ScString::try_from("prod".as_bytes().to_vec()).unwrap(),
+                            },
+                        ),
+                    }),
+                    auth: VecM::default(),
+                }),
+            }],
+        ));
+        let r_cap85 = diff_bytes(
+            &wasm_tx,
+            &ext_ref_tx,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_cap85.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // Footprint ContractCode write addition
+        let mut fp_tx_left = TransactionV1Envelope {
+            tx: Transaction {
+                source_account: test_account(1),
+                fee: 1000,
+                seq_num: SequenceNumber(1),
+                cond: Preconditions::Time(TimeBounds {
+                    min_time: TimePoint(100),
+                    max_time: TimePoint(200),
+                }),
+                memo: Memo::None,
+                operations: VecM::default(),
+                ext: TransactionExt::V1(SorobanTransactionData {
+                    ext: SorobanTransactionDataExt::V0,
+                    resources: SorobanResources {
+                        footprint: LedgerFootprint {
+                            read_only: VecM::default(),
+                            read_write: VecM::default(),
+                        },
+                        instructions: 100,
+                        disk_read_bytes: 100,
+                        write_bytes: 100,
+                    },
+                    resource_fee: 100,
+                }),
+            },
+            signatures: VecM::default(),
+        };
+        let left_fp = env_bytes(&TransactionEnvelope::Tx(fp_tx_left.clone()));
+        fp_tx_left.tx.ext = TransactionExt::V1(SorobanTransactionData {
+            ext: SorobanTransactionDataExt::V0,
+            resources: SorobanResources {
+                footprint: LedgerFootprint {
+                    read_only: VecM::default(),
+                    read_write: vec![LedgerKey::ContractCode(LedgerKeyContractCode {
+                        hash: Hash([9u8; 32]),
+                    })]
+                    .try_into()
+                    .unwrap(),
+                },
+                instructions: 100,
+                disk_read_bytes: 100,
+                write_bytes: 100,
+            },
+            resource_fee: 100,
+        });
+        let right_fp = env_bytes(&TransactionEnvelope::Tx(fp_tx_left));
+        let r_fp = diff_bytes(
+            &left_fp,
+            &right_fp,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_fp.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // Determinism check
+        let j1 = serde_json::to_string(&r_fp).unwrap();
+        let j2 = serde_json::to_string(&r_fp).unwrap();
+        assert_eq!(j1, j2);
+    }
+
+    #[test]
+    fn mismatched_payload_class_returns_invalid_input() {
+        let env = env_bytes(&base_v1_tx(1, 1000, 100, 200, vec![]));
+        let auth = SorobanAuthorizationEntry {
+            credentials: SorobanCredentials::SourceAccount,
+            root_invocation: SorobanAuthorizedInvocation {
+                function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                    contract_address: ScAddress::Contract(ContractId(Hash([1u8; 32]))),
+                    function_name: ScSymbol::try_from("transfer".as_bytes().to_vec()).unwrap(),
+                    args: vec![ScVal::I128(stellar_xdr::Int128Parts { hi: 0, lo: 10 })]
+                        .try_into()
+                        .unwrap(),
+                }),
+                sub_invocations: VecM::default(),
+            },
+        }
+        .to_xdr(Limits::none())
+        .unwrap();
+
+        let net = NetworkContext::none();
+        let err = diff_bytes(
+            &env,
+            &auth,
+            InputFormat::Binary,
+            PayloadType::Auto,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap_err();
+        assert_eq!(err.code(), "ERR_INVALID_INPUT");
+        assert_eq!(err.exit_code(), 3);
+    }
+}

@@ -1,9 +1,15 @@
+pub mod diff;
 pub mod error;
 pub mod ingest;
 pub mod ir;
 pub mod network;
 
 use std::io::Read;
+
+pub use diff::{
+    diff_bytes, diff_reports, ChangeKind, DiffChange, DiffCounts, DiffOptions, DiffReport,
+    DiffRisk, DiffSummary, PayloadDigest, DIFF_SCHEMA_VERSION,
+};
 
 pub use error::SigncheckXdrError;
 pub use ingest::{
