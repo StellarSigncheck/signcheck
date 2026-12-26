@@ -111,6 +111,16 @@ Tx hash      : 3a4cb4668184e250946e1fab5f75afe4e9dacc1b44a460a646ee39640ecd3bd9
 
 To emit SARIF 2.1.0 for CI code scanning, pass `--format sarif --out report.sarif`.
 
+Compare two unsigned XDR payloads offline and gate on risk escalations:
+
+```bash
+./target/release/stellar-signcheck diff baseline.xdr.b64 candidate.xdr.b64 \
+  --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml \
+  --network testnet \
+  --fail-on-escalation \
+  --format human
+```
+
 ## Exit Codes
 
 | Exit Code | Meaning |
