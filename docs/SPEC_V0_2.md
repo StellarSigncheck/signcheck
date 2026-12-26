@@ -40,8 +40,13 @@ stellar-signcheck diff <LEFT_XDR> <RIGHT_XDR> \
 | Preconditions | Equal-or-shorter `TimeBounds` shift | `LOW` with `--ignore-time-bounds-shift`, else `ELEVATED` |
 | Classic Ops | Added `AccountMerge`, `SetOptions`, `Clawback`, `ChangeTrust` (`i64::MAX` or increase), destination/source change | `CRITICAL` |
 | Soroban | Contract ID, function name, host function type, CAP-84 `W...` introduction, CAP-85 `ExternalRef` change, nested auth sub-invocation addition | `CRITICAL` |
-| Soroban | Extended `signature_expiration_ledger`, increased `resource_fee`, added `ContractData` write key | `ELEVATED` |
+| Soroban | Extended `signature_expiration_ledger`, increased `resource_fee`, added `ContractData` write key, increased `SorobanResources` (`instructions`, `disk_read_bytes`, `write_bytes`) | `ELEVATED` |
 | Soroban Footprint | Added `ContractCode` or `ContractInstance` key to `read_write` footprint | `CRITICAL` |
+| Canonical Catch-All | Any residual normalized XDR byte difference not covered by a domain rule (`xdr.unmodeled_delta`) | `CRITICAL` |
+
+### Fail-Closed Canonical XDR Fallback Invariant
+
+After running domain-specific IR and decoded-XDR comparisons, the engine clones both decoded payloads, normalizes only `seq_num` when `--ignore-sequence` is enabled, and compares their canonical XDR bytes. If the canonical bytes differ and no domain rule emitted a change, the engine emits a `CRITICAL` finding at `xdr.unmodeled_delta` so `summary.identical` can never silently report `true` on differing XDR payloads.
 
 ### JSON v1 Schema (`schema_version = "1"`, `mode = "offline_diff"`)
 

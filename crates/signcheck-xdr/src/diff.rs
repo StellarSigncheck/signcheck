@@ -2215,4 +2215,309 @@ mod tests {
         assert_eq!(err.code(), "ERR_INVALID_INPUT");
         assert_eq!(err.exit_code(), 3);
     }
+
+    #[test]
+    fn adversarial_soroban_args_wasm_cap84_and_auth_depth_caught() {
+        let net = NetworkContext::none();
+
+        // 1. InvokeContract ScVal argument swap (same contract & function) -> CRITICAL
+        let invoke_tx = |amt: u64| {
+            env_bytes(&base_v1_tx(
+                1,
+                1000,
+                100,
+                200,
+                vec![Operation {
+                    source_account: None,
+                    body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                        host_function: HostFunction::InvokeContract(InvokeContractArgs {
+                            contract_address: ScAddress::Contract(ContractId(Hash([1u8; 32]))),
+                            function_name: ScSymbol::try_from("transfer".as_bytes().to_vec())
+                                .unwrap(),
+                            args: vec![ScVal::U64(amt)].try_into().unwrap(),
+                        }),
+                        auth: VecM::default(),
+                    }),
+                }],
+            ))
+        };
+        let r_args = diff_bytes(
+            &invoke_tx(100),
+            &invoke_tx(999_999),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert!(!r_args.summary.identical);
+        assert_eq!(r_args.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // 2. Standalone SorobanAuthorizationEntry ContractFn argument swap -> CRITICAL
+        let auth_entry = |amt: u64, sub: Vec<SorobanAuthorizedInvocation>| {
+            SorobanAuthorizationEntry {
+                credentials: SorobanCredentials::SourceAccount,
+                root_invocation: SorobanAuthorizedInvocation {
+                    function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                        contract_address: ScAddress::Contract(ContractId(Hash([1u8; 32]))),
+                        function_name: ScSymbol::try_from("transfer".as_bytes().to_vec()).unwrap(),
+                        args: vec![ScVal::U64(amt)].try_into().unwrap(),
+                    }),
+                    sub_invocations: sub.try_into().unwrap(),
+                },
+            }
+            .to_xdr(Limits::none())
+            .unwrap()
+        };
+        let r_auth_args = diff_bytes(
+            &auth_entry(10, vec![]),
+            &auth_entry(20, vec![]),
+            InputFormat::Binary,
+            PayloadType::AuthEntry,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_auth_args.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // 3. Nested Soroban auth sub-invocation addition -> CRITICAL
+        let sub_node = SorobanAuthorizedInvocation {
+            function: SorobanAuthorizedFunction::ContractFn(InvokeContractArgs {
+                contract_address: ScAddress::Contract(ContractId(Hash([2u8; 32]))),
+                function_name: ScSymbol::try_from("approve".as_bytes().to_vec()).unwrap(),
+                args: VecM::default(),
+            }),
+            sub_invocations: VecM::default(),
+        };
+        let r_depth = diff_bytes(
+            &auth_entry(10, vec![]),
+            &auth_entry(10, vec![sub_node]),
+            InputFormat::Binary,
+            PayloadType::AuthEntry,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_depth.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // 4. CreateContract Wasm(hash_A) -> Wasm(hash_B) AND UploadContractWasm bytecode swap -> CRITICAL
+        let create_wasm = |h: u8| {
+            env_bytes(&base_v1_tx(
+                1,
+                1000,
+                100,
+                200,
+                vec![Operation {
+                    source_account: None,
+                    body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                        host_function: HostFunction::CreateContract(CreateContractArgs {
+                            contract_id_preimage: ContractIdPreimage::Asset(
+                                stellar_xdr::Asset::Native,
+                            ),
+                            executable: ContractExecutable::Wasm(Hash([h; 32])),
+                        }),
+                        auth: VecM::default(),
+                    }),
+                }],
+            ))
+        };
+        let r_wasm = diff_bytes(
+            &create_wasm(1),
+            &create_wasm(2),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_wasm.summary.highest_risk, Some(DiffRisk::Critical));
+
+        let upload_wasm = |b: &[u8]| {
+            env_bytes(&base_v1_tx(
+                1,
+                1000,
+                100,
+                200,
+                vec![Operation {
+                    source_account: None,
+                    body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                        host_function: HostFunction::UploadContractWasm(
+                            b.to_vec().try_into().unwrap(),
+                        ),
+                        auth: VecM::default(),
+                    }),
+                }],
+            ))
+        };
+        let r_upload = diff_bytes(
+            &upload_wasm(b"\x00asm\x01\x00\x00\x00"),
+            &upload_wasm(b"\x00asm\x01\x00\x00\x01"),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_upload.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // 5. CAP-84 muxed contract introduction -> CRITICAL
+        let with_cap84 = env_bytes(&base_v1_tx(
+            1,
+            1000,
+            100,
+            200,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                    host_function: HostFunction::InvokeContract(InvokeContractArgs {
+                        contract_address: ScAddress::MuxedContract(stellar_xdr::MuxedContract {
+                            contract_id: ContractId(Hash([1u8; 32])),
+                            id: 42,
+                        }),
+                        function_name: ScSymbol::try_from("transfer".as_bytes().to_vec()).unwrap(),
+                        args: vec![ScVal::U64(100)].try_into().unwrap(),
+                    }),
+                    auth: VecM::default(),
+                }),
+            }],
+        ));
+        let r_cap84 = diff_bytes(
+            &invoke_tx(100),
+            &with_cap84,
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_cap84.summary.highest_risk, Some(DiffRisk::Critical));
+    }
+
+    #[test]
+    fn adversarial_preconditions_v2_memo_payment_and_resources_caught() {
+        let net = NetworkContext::none();
+
+        // 1. Preconditions::V2 extra_signers added -> CRITICAL; Memo changed -> ELEVATED
+        let base_env = base_v1_tx(1, 1000, 100, 200, vec![]);
+        let mut with_memo = base_env.clone();
+        if let TransactionEnvelope::Tx(ref mut v1) = with_memo {
+            v1.tx.memo = Memo::Text(b"changed".to_vec().try_into().unwrap());
+        }
+        let r_memo = diff_bytes(
+            &env_bytes(&base_env),
+            &env_bytes(&with_memo),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_memo.summary.highest_risk, Some(DiffRisk::Elevated));
+
+        let mut with_extra_signer = base_env.clone();
+        if let TransactionEnvelope::Tx(ref mut v1) = with_extra_signer {
+            v1.tx.cond = Preconditions::V2(stellar_xdr::PreconditionsV2 {
+                time_bounds: Some(TimeBounds {
+                    min_time: TimePoint(100),
+                    max_time: TimePoint(200),
+                }),
+                ledger_bounds: None,
+                min_seq_num: None,
+                min_seq_age: stellar_xdr::Duration(0),
+                min_seq_ledger_gap: 0,
+                extra_signers: vec![stellar_xdr::SignerKey::Ed25519(Uint256([5u8; 32]))]
+                    .try_into()
+                    .unwrap(),
+            });
+        }
+        let r_es = diff_bytes(
+            &env_bytes(&base_env),
+            &env_bytes(&with_extra_signer),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_es.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // 2. Classic Payment amount/destination escalation -> CRITICAL
+        let pay_tx = |dest_byte: u8, amount: i64| {
+            env_bytes(&base_v1_tx(
+                1,
+                1000,
+                100,
+                200,
+                vec![Operation {
+                    source_account: None,
+                    body: OperationBody::Payment(stellar_xdr::PaymentOp {
+                        destination: test_account(dest_byte),
+                        asset: stellar_xdr::Asset::Native,
+                        amount,
+                    }),
+                }],
+            ))
+        };
+        let r_pay = diff_bytes(
+            &pay_tx(2, 100),
+            &pay_tx(3, 500),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_pay.summary.highest_risk, Some(DiffRisk::Critical));
+
+        // 3. SorobanResources instructions increase -> ELEVATED
+        let res_tx = |insns: u32| {
+            env_bytes(&TransactionEnvelope::Tx(TransactionV1Envelope {
+                tx: Transaction {
+                    source_account: test_account(1),
+                    fee: 1000,
+                    seq_num: SequenceNumber(1),
+                    cond: Preconditions::Time(TimeBounds {
+                        min_time: TimePoint(100),
+                        max_time: TimePoint(200),
+                    }),
+                    memo: Memo::None,
+                    operations: VecM::default(),
+                    ext: TransactionExt::V1(SorobanTransactionData {
+                        ext: SorobanTransactionDataExt::V0,
+                        resources: SorobanResources {
+                            footprint: LedgerFootprint {
+                                read_only: VecM::default(),
+                                read_write: VecM::default(),
+                            },
+                            instructions: insns,
+                            disk_read_bytes: 100,
+                            write_bytes: 100,
+                        },
+                        resource_fee: 100,
+                    }),
+                },
+                signatures: VecM::default(),
+            }))
+        };
+        let r_res = diff_bytes(
+            &res_tx(100),
+            &res_tx(500_000),
+            InputFormat::Binary,
+            PayloadType::Envelope,
+            &net,
+            &DiffOptions::default(),
+            "0.1.0",
+        )
+        .unwrap();
+        assert_eq!(r_res.summary.highest_risk, Some(DiffRisk::Elevated));
+    }
 }

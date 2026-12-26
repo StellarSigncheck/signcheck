@@ -241,3 +241,74 @@ severity = "block"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_diff_soroban_arg_mutation_exits_2_and_missing_network_pin_exits_3() {
+    let dir = temp_dir("soroban_args");
+    let left = dir.join("left.xdr.b64");
+    let right = dir.join("right.xdr.b64");
+    let policy = dir.join("pinned.toml");
+
+    let make_invoke = |amt: u64| {
+        tx_b64(
+            10,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(stellar_xdr::InvokeHostFunctionOp {
+                    host_function: stellar_xdr::HostFunction::InvokeContract(InvokeContractArgs {
+                        contract_address: ScAddress::Contract(ContractId(Hash([1u8; 32]))),
+                        function_name: ScSymbol::try_from("transfer".as_bytes().to_vec()).unwrap(),
+                        args: vec![ScVal::U64(amt)].try_into().unwrap(),
+                    }),
+                    auth: VecM::default(),
+                }),
+            }],
+        )
+    };
+    fs::write(&left, make_invoke(100)).unwrap();
+    fs::write(&right, make_invoke(999_999)).unwrap();
+    fs::write(
+        &policy,
+        r#"
+schema_version = "1"
+expected_network = "testnet"
+
+[rules.classic_account_merge]
+enabled = true
+severity = "block"
+"#,
+    )
+    .unwrap();
+
+    // Soroban InvokeContract argument mutation MUST exit 2 under --fail-on-escalation
+    let out_esc = Command::new(bin())
+        .args([
+            "diff",
+            left.to_str().unwrap(),
+            right.to_str().unwrap(),
+            "--fail-on-escalation",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_esc.status.code(), Some(2));
+    let v: serde_json::Value = serde_json::from_slice(&out_esc.stdout).unwrap();
+    assert_eq!(v["summary"]["identical"], false);
+    assert_eq!(v["summary"]["highest_risk"], "CRITICAL");
+
+    // Network-pinned policy with omitted --network MUST fail closed with exit 3
+    let out_pin = Command::new(bin())
+        .args([
+            "diff",
+            left.to_str().unwrap(),
+            right.to_str().unwrap(),
+            "--policy",
+            policy.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_pin.status.code(), Some(3));
+
+    let _ = fs::remove_dir_all(&dir);
+}
