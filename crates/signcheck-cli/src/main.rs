@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -5,10 +6,13 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
-use signcheck_policy::{evaluate, EvalError, EvalOptions, Policy, PolicyError, Verdict};
+use signcheck_policy::{
+    evaluate, EvalError, EvalOptions, Finding, Policy, PolicyError, Severity, Verdict,
+};
 use signcheck_report::{render_human, render_json, render_sarif, Report, ReportError};
 use signcheck_xdr::{
-    inspect_reader, InputFormat, NetworkAlias, NetworkContext, PayloadType, SigncheckXdrError,
+    diff_reports, inspect_reader, DiffOptions, DiffReport, DiffRisk, InputFormat, NetworkAlias,
+    NetworkContext, PayloadType, SigncheckXdrError,
 };
 
 #[derive(Debug, Parser)]
@@ -94,6 +98,59 @@ enum Commands {
         /// Write output safely to a file (refuses symlinks, atomic rename).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+
+    /// Compare two unsigned or partially signed XDR payloads offline.
+    Diff {
+        /// Path to left (baseline) XDR file, or '-' to read from stdin.
+        left: String,
+
+        /// Path to right (candidate) XDR file, or '-' to read from stdin.
+        right: String,
+
+        /// Input encoding format.
+        #[arg(long, value_enum, default_value_t = CliInputFormat::Auto)]
+        input_format: CliInputFormat,
+
+        /// Expected XDR payload type.
+        #[arg(long, value_enum, default_value_t = CliPayloadType::Auto)]
+        payload_type: CliPayloadType,
+
+        /// Operator-declared network alias (offline context only).
+        #[arg(long, value_enum)]
+        network: Option<CliNetwork>,
+
+        /// Operator-declared custom network passphrase (offline context only).
+        #[arg(long)]
+        network_passphrase: Option<String>,
+
+        /// Optional TOML v1 policy file to compute policy regression delta.
+        #[arg(long)]
+        policy: Option<PathBuf>,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
+        format: InspectOutputFormat,
+
+        /// Write output safely to a file (refuses symlinks, atomic rename).
+        #[arg(long)]
+        out: Option<PathBuf>,
+
+        /// Ignore transaction sequence number differences.
+        #[arg(long)]
+        ignore_sequence: bool,
+
+        /// Downgrade equal-or-shorter TimeBounds shifts from ELEVATED to LOW.
+        #[arg(long)]
+        ignore_time_bounds_shift: bool,
+
+        /// Exit with code 2 if any non-ignored structural change is detected.
+        #[arg(long)]
+        fail_on_change: bool,
+
+        /// Exit with code 2 on ELEVATED/CRITICAL diff risk or policy regression.
+        #[arg(long)]
+        fail_on_escalation: bool,
     },
 
     /// Policy management commands.
@@ -315,6 +372,114 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             emit_output(&rendered, out.as_deref())?;
             Ok(exit_code)
         }
+        Commands::Diff {
+            left,
+            right,
+            input_format,
+            payload_type,
+            network,
+            network_passphrase,
+            policy: policy_path,
+            format,
+            out,
+            ignore_sequence,
+            ignore_time_bounds_shift,
+            fail_on_change,
+            fail_on_escalation,
+        } => {
+            if left == "-" && right == "-" {
+                return Err(CliError::Xdr(SigncheckXdrError::InvalidInput {
+                    detail: "left and right inputs cannot both be stdin ('-')".to_string(),
+                }));
+            }
+            let net_ctx = NetworkContext::resolve(network.map(Into::into), network_passphrase)?;
+            let left_insp = read_and_inspect(&left, input_format, payload_type, &net_ctx, version)?;
+            let right_insp =
+                read_and_inspect(&right, input_format, payload_type, &net_ctx, version)?;
+            let mut diff_report = diff_reports(
+                &left_insp,
+                &right_insp,
+                &DiffOptions {
+                    ignore_sequence,
+                    ignore_time_bounds_shift,
+                },
+            )?;
+
+            let mut policy_regressed = false;
+            let mut added_warn_or_block = false;
+            if let Some(p_path) = policy_path.as_deref() {
+                let policy = Policy::from_file(p_path)?;
+                let left_eval = evaluate(&policy, &left_insp, EvalOptions::default())?;
+                let right_eval = evaluate(&policy, &right_insp, EvalOptions::default())?;
+
+                policy_regressed =
+                    left_eval.verdict == Verdict::Pass && right_eval.verdict == Verdict::Block;
+
+                let key_of = |f: &Finding| {
+                    (
+                        f.rule_id.clone(),
+                        f.xdr_path.clone(),
+                        format!("{:?}", f.severity),
+                        format!("{:?}", f.status),
+                    )
+                };
+                let left_keys: BTreeSet<_> = left_eval.findings.iter().map(key_of).collect();
+                let right_keys: BTreeSet<_> = right_eval.findings.iter().map(key_of).collect();
+
+                let added_findings: Vec<&Finding> = right_eval
+                    .findings
+                    .iter()
+                    .filter(|f| !left_keys.contains(&key_of(f)))
+                    .collect();
+                let resolved_findings: Vec<&Finding> = left_eval
+                    .findings
+                    .iter()
+                    .filter(|f| !right_keys.contains(&key_of(f)))
+                    .collect();
+
+                added_warn_or_block = added_findings
+                    .iter()
+                    .any(|f| matches!(f.severity, Severity::Warn | Severity::Block));
+
+                let policy_name = p_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("policy.toml")
+                    .to_string();
+
+                diff_report.policy_delta = Some(json!({
+                    "policy_name": policy_name,
+                    "policy_sha256": policy.policy_sha256,
+                    "left_verdict": left_eval.verdict,
+                    "right_verdict": right_eval.verdict,
+                    "verdict_regressed": policy_regressed,
+                    "added_findings": added_findings,
+                    "resolved_findings": resolved_findings,
+                }));
+            }
+
+            let rendered = match format {
+                InspectOutputFormat::Human => render_diff_human(&diff_report),
+                InspectOutputFormat::Json => {
+                    let mut s =
+                        serde_json::to_string_pretty(&diff_report).map_err(ReportError::from)?;
+                    s.push('\n');
+                    s
+                }
+            };
+            emit_output(&rendered, out.as_deref())?;
+
+            let has_escalation = matches!(
+                diff_report.summary.highest_risk,
+                Some(DiffRisk::Elevated | DiffRisk::Critical)
+            ) || policy_regressed
+                || added_warn_or_block;
+
+            let triggered = (fail_on_change && !diff_report.summary.identical)
+                || (fail_on_escalation && has_escalation);
+
+            Ok(if triggered { 2 } else { 0 })
+        }
         Commands::Policy { command } => match command {
             PolicyCommands::Validate { file, format } => {
                 let policy = Policy::from_file(&file)?;
@@ -459,6 +624,65 @@ fn write_file_safely(target: &Path, bytes: &[u8]) -> Result<(), io::Error> {
     }
 
     Ok(())
+}
+
+fn render_diff_human(report: &DiffReport) -> String {
+    let mut out = String::new();
+    out.push_str("StellarSigncheck Offline Diff\n");
+    out.push_str(&format!("Left SHA-256  : {}\n", report.left.sha256));
+    out.push_str(&format!("Right SHA-256 : {}\n", report.right.sha256));
+    out.push_str(&format!("Identical     : {}\n", report.summary.identical));
+    out.push_str(&format!(
+        "Highest Risk  : {}\n",
+        report
+            .summary
+            .highest_risk
+            .map(|r| format!("{r:?}").to_uppercase())
+            .unwrap_or_else(|| "NONE".to_string())
+    ));
+    out.push_str(&format!(
+        "Counts        : critical={}, elevated={}, low={}, info={}\n",
+        report.summary.counts.critical,
+        report.summary.counts.elevated,
+        report.summary.counts.low,
+        report.summary.counts.info
+    ));
+
+    if !report.changes.is_empty() {
+        out.push_str("\nChanges:\n");
+        out.push_str("Risk | Kind | XDR Path | Reason\n");
+        for c in &report.changes {
+            out.push_str(&format!(
+                "{} | {:?} | {} | {}\n",
+                format!("{:?}", c.risk).to_uppercase(),
+                c.change_kind,
+                c.xdr_path,
+                c.reason
+            ));
+        }
+    }
+
+    if let Some(pd) = &report.policy_delta {
+        out.push_str("\nPolicy Delta:\n");
+        out.push_str(&format!(
+            "Policy        : {} ({})\n",
+            pd["policy_name"].as_str().unwrap_or("unknown"),
+            pd["policy_sha256"].as_str().unwrap_or("")
+        ));
+        out.push_str(&format!(
+            "Verdict       : {} -> {} (regressed={})\n",
+            pd["left_verdict"].as_str().unwrap_or("UNKNOWN"),
+            pd["right_verdict"].as_str().unwrap_or("UNKNOWN"),
+            pd["verdict_regressed"].as_bool().unwrap_or(false)
+        ));
+        out.push_str(&format!(
+            "Findings      : added={}, resolved={}\n",
+            pd["added_findings"].as_array().map_or(0, Vec::len),
+            pd["resolved_findings"].as_array().map_or(0, Vec::len)
+        ));
+    }
+
+    out
 }
 
 fn count_configured_rules(policy: &Policy) -> usize {
