@@ -17,7 +17,7 @@ permissions:
 
 jobs:
   fuzz:
-    name: Cargo Fuzz (3 Targets)
+    name: Cargo Fuzz (4 Targets)
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -37,3 +37,6 @@ jobs:
 
       - name: Run fuzz_policy_toml
         run: cargo +nightly fuzz run fuzz_policy_toml -- -max_total_time=20 -max_len=262144
+
+      - name: Run fuzz_diff_pair
+        run: cargo +nightly fuzz run fuzz_diff_pair -- -max_total_time=20 -max_len=1500000
