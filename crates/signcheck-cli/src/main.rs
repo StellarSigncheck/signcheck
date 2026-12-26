@@ -11,8 +11,9 @@ use signcheck_policy::{
 };
 use signcheck_report::{render_human, render_json, render_sarif, Report, ReportError};
 use signcheck_xdr::{
-    diff_reports, inspect_reader, DiffOptions, DiffReport, DiffRisk, InputFormat, NetworkAlias,
-    NetworkContext, PayloadType, SigncheckXdrError,
+    diff_bytes_with_reports, inspect_reader, read_bounded, DiffOptions, DiffReport, DiffRisk,
+    InputFormat, NetworkAlias, NetworkContext, PayloadType, SigncheckXdrError,
+    MAX_BASE64_INPUT_BYTES, MAX_BINARY_INPUT_BYTES,
 };
 
 #[derive(Debug, Parser)]
@@ -393,16 +394,19 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 }));
             }
             let net_ctx = NetworkContext::resolve(network.map(Into::into), network_passphrase)?;
-            let left_insp = read_and_inspect(&left, input_format, payload_type, &net_ctx, version)?;
-            let right_insp =
-                read_and_inspect(&right, input_format, payload_type, &net_ctx, version)?;
-            let mut diff_report = diff_reports(
-                &left_insp,
-                &right_insp,
+            let left_raw = read_raw_input(&left, input_format)?;
+            let right_raw = read_raw_input(&right, input_format)?;
+            let (mut diff_report, left_insp, right_insp) = diff_bytes_with_reports(
+                &left_raw,
+                &right_raw,
+                input_format.into(),
+                payload_type.into(),
+                &net_ctx,
                 &DiffOptions {
                     ignore_sequence,
                     ignore_time_bounds_shift,
                 },
+                version,
             )?;
 
             let mut policy_regressed = false;
@@ -513,6 +517,20 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 Ok(0)
             }
         },
+    }
+}
+
+fn read_raw_input(input: &str, input_format: CliInputFormat) -> Result<Vec<u8>, SigncheckXdrError> {
+    let max_bytes = match InputFormat::from(input_format) {
+        InputFormat::Binary => MAX_BINARY_INPUT_BYTES,
+        InputFormat::Base64 | InputFormat::Auto => MAX_BASE64_INPUT_BYTES,
+    };
+    if input == "-" {
+        let stdin = io::stdin();
+        read_bounded(stdin.lock(), max_bytes)
+    } else {
+        let file = File::open(input)?;
+        read_bounded(file, max_bytes)
     }
 }
 

@@ -7,8 +7,8 @@ pub mod network;
 use std::io::Read;
 
 pub use diff::{
-    diff_bytes, diff_reports, ChangeKind, DiffChange, DiffCounts, DiffOptions, DiffReport,
-    DiffRisk, DiffSummary, PayloadDigest, DIFF_SCHEMA_VERSION,
+    diff_bytes, diff_bytes_with_reports, diff_reports, ChangeKind, DiffChange, DiffCounts,
+    DiffOptions, DiffReport, DiffRisk, DiffSummary, PayloadDigest, DIFF_SCHEMA_VERSION,
 };
 
 pub use error::SigncheckXdrError;

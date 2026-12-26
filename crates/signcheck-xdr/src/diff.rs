@@ -1,13 +1,19 @@
 use std::collections::BTreeSet;
 
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+use stellar_xdr::{
+    FeeBumpTransactionInnerTx, HostFunction, Limits, Memo, Operation, OperationBody, Preconditions,
+    SequenceNumber, SorobanAuthorizationEntry, SorobanAuthorizedFunction,
+    SorobanAuthorizedInvocation, SorobanResources, TransactionEnvelope, TransactionExt, WriteXdr,
+};
 
 use crate::error::SigncheckXdrError;
-use crate::ingest::{InputFormat, PayloadType};
-use crate::inspect_bytes;
+use crate::ingest::{decode_payload, ingest_raw_bytes, DecodedPayload, InputFormat, PayloadType};
 use crate::ir::{
-    AuthEntrySummary, AuthInvocationNode, Cap84AddressRef, Cap85ExecutableRef, InspectionReport,
-    OperationDetail, OperationSummary, PreconditionsSummary, SorobanSummary, TxSummary,
+    build_inspection_report, AuthEntrySummary, AuthInvocationNode, Cap84AddressRef,
+    Cap85ExecutableRef, InspectionReport, OperationDetail, OperationSummary, PreconditionsSummary,
+    SorobanSummary, TxSummary,
 };
 use crate::network::{NetworkContext, NetworkContextReport};
 
@@ -91,9 +97,725 @@ pub fn diff_bytes(
     options: &DiffOptions,
     tool_version: &str,
 ) -> Result<DiffReport, SigncheckXdrError> {
-    let left = inspect_bytes(left_raw, format, payload_type, network, tool_version)?;
-    let right = inspect_bytes(right_raw, format, payload_type, network, tool_version)?;
-    diff_reports(&left, &right, options)
+    let (report, _, _) = diff_bytes_with_reports(
+        left_raw,
+        right_raw,
+        format,
+        payload_type,
+        network,
+        options,
+        tool_version,
+    )?;
+    Ok(report)
+}
+
+/// Decode two raw XDR payloads once, run full decoded-XDR + IR diffing with fail-closed
+/// canonical fallback, and return `(DiffReport, left_inspection, right_inspection)`.
+pub fn diff_bytes_with_reports(
+    left_raw: &[u8],
+    right_raw: &[u8],
+    format: InputFormat,
+    payload_type: PayloadType,
+    network: &NetworkContext,
+    options: &DiffOptions,
+    tool_version: &str,
+) -> Result<(DiffReport, InspectionReport, InspectionReport), SigncheckXdrError> {
+    let left_xdr = ingest_raw_bytes(left_raw, format)?;
+    let right_xdr = ingest_raw_bytes(right_raw, format)?;
+    let left_decoded = decode_payload(&left_xdr, payload_type)?;
+    let right_decoded = decode_payload(&right_xdr, payload_type)?;
+
+    let left_insp = build_inspection_report(&left_decoded, &left_xdr, network, tool_version)?;
+    let right_insp = build_inspection_report(&right_decoded, &right_xdr, network, tool_version)?;
+
+    let mut report = diff_reports(&left_insp, &right_insp, options)?;
+    diff_decoded_payloads(&left_decoded, &right_decoded, options, &mut report.changes);
+
+    // Fail-closed canonical XDR catch-all invariant: if normalized canonical XDR bytes differ
+    // and no domain rule emitted a change, emit a CRITICAL unmodeled delta.
+    if report.changes.is_empty()
+        && canonical_normalized_xdr(&left_decoded, options)
+            != canonical_normalized_xdr(&right_decoded, options)
+    {
+        push_change(
+            &mut report.changes,
+            "xdr.unmodeled_delta",
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(left_insp.input.sha256.clone()),
+            Some(right_insp.input.sha256.clone()),
+            "Decoded XDR payloads differ outside modeled diff fields (fail-closed fallback)",
+        );
+    }
+
+    finalize_diff_report(&mut report);
+    Ok((report, left_insp, right_insp))
+}
+
+fn finalize_diff_report(report: &mut DiffReport) {
+    report.changes.sort_by(|a, b| {
+        a.xdr_path
+            .cmp(&b.xdr_path)
+            .then_with(|| a.change_kind.cmp(&b.change_kind))
+            .then_with(|| a.risk.cmp(&b.risk))
+            .then_with(|| a.left_value.cmp(&b.left_value))
+            .then_with(|| a.right_value.cmp(&b.right_value))
+            .then_with(|| a.reason.cmp(&b.reason))
+    });
+    report.changes.dedup();
+
+    let mut counts = DiffCounts::default();
+    let mut highest_risk: Option<DiffRisk> = None;
+    for c in &report.changes {
+        match c.risk {
+            DiffRisk::Info => counts.info += 1,
+            DiffRisk::Low => counts.low += 1,
+            DiffRisk::Elevated => counts.elevated += 1,
+            DiffRisk::Critical => counts.critical += 1,
+        }
+        highest_risk = Some(match highest_risk {
+            Some(prev) => prev.max(c.risk),
+            None => c.risk,
+        });
+    }
+
+    report.summary = DiffSummary {
+        identical: report.changes.is_empty(),
+        highest_risk,
+        counts,
+    };
+}
+
+fn xdr_sha256<T: WriteXdr>(val: &T) -> String {
+    match val.to_xdr(Limits::none()) {
+        Ok(bytes) => hex::encode(Sha256::digest(&bytes)),
+        Err(_) => "xdr_encode_error".to_string(),
+    }
+}
+
+fn canonical_normalized_xdr(payload: &DecodedPayload, options: &DiffOptions) -> Option<Vec<u8>> {
+    match payload {
+        DecodedPayload::TransactionEnvelope(env) => {
+            let mut cloned = env.as_ref().clone();
+            if options.ignore_sequence {
+                match &mut cloned {
+                    TransactionEnvelope::TxV0(v0) => v0.tx.seq_num = SequenceNumber(0),
+                    TransactionEnvelope::Tx(v1) => v1.tx.seq_num = SequenceNumber(0),
+                    TransactionEnvelope::TxFeeBump(fb) => match &mut fb.tx.inner_tx {
+                        FeeBumpTransactionInnerTx::Tx(inner) => {
+                            inner.tx.seq_num = SequenceNumber(0);
+                        }
+                    },
+                }
+            }
+            cloned.to_xdr(Limits::none()).ok()
+        }
+        DecodedPayload::SorobanAuthEntry(entry) => entry.to_xdr(Limits::none()).ok(),
+    }
+}
+
+fn diff_decoded_payloads(
+    left: &DecodedPayload,
+    right: &DecodedPayload,
+    options: &DiffOptions,
+    changes: &mut Vec<DiffChange>,
+) {
+    match (left, right) {
+        (DecodedPayload::TransactionEnvelope(le), DecodedPayload::TransactionEnvelope(re)) => {
+            diff_decoded_envelopes(le, re, options, changes);
+        }
+        (DecodedPayload::SorobanAuthEntry(la), DecodedPayload::SorobanAuthEntry(ra)) => {
+            diff_decoded_auth_entry(la, ra, "auth_entry", changes);
+        }
+        _ => {}
+    }
+}
+
+fn extract_inner_tx_parts(
+    env: &TransactionEnvelope,
+) -> (
+    &Memo,
+    Option<&Preconditions>,
+    &[Operation],
+    Option<&SorobanResources>,
+    &[stellar_xdr::DecoratedSignature],
+) {
+    match env {
+        TransactionEnvelope::TxV0(v0) => (
+            &v0.tx.memo,
+            None,
+            v0.tx.operations.as_slice(),
+            None,
+            v0.signatures.as_slice(),
+        ),
+        TransactionEnvelope::Tx(v1) => {
+            let res = match &v1.tx.ext {
+                TransactionExt::V1(data) => Some(&data.resources),
+                TransactionExt::V0 => None,
+            };
+            (
+                &v1.tx.memo,
+                Some(&v1.tx.cond),
+                v1.tx.operations.as_slice(),
+                res,
+                v1.signatures.as_slice(),
+            )
+        }
+        TransactionEnvelope::TxFeeBump(fb) => match &fb.tx.inner_tx {
+            FeeBumpTransactionInnerTx::Tx(v1) => {
+                let res = match &v1.tx.ext {
+                    TransactionExt::V1(data) => Some(&data.resources),
+                    TransactionExt::V0 => None,
+                };
+                (
+                    &v1.tx.memo,
+                    Some(&v1.tx.cond),
+                    v1.tx.operations.as_slice(),
+                    res,
+                    fb.signatures.as_slice(),
+                )
+            }
+        },
+    }
+}
+
+fn diff_decoded_envelopes(
+    left: &TransactionEnvelope,
+    right: &TransactionEnvelope,
+    _options: &DiffOptions,
+    changes: &mut Vec<DiffChange>,
+) {
+    let (lmemo, lcond, lops, lres, lsigs) = extract_inner_tx_parts(left);
+    let (rmemo, rcond, rops, rres, rsigs) = extract_inner_tx_parts(right);
+
+    // 1. Memo
+    if lmemo != rmemo {
+        push_change(
+            changes,
+            "tx.memo",
+            ChangeKind::Modified,
+            DiffRisk::Elevated,
+            Some(format!("{lmemo:?}")),
+            Some(format!("{rmemo:?}")),
+            "Transaction memo changed",
+        );
+    }
+
+    // 2. Preconditions::V2 (extra_signers, ledger_bounds, min_seq_num, min_seq_age, min_seq_ledger_gap)
+    if let (Some(lc), Some(rc)) = (lcond, rcond) {
+        diff_decoded_preconditions_v2(lc, rc, changes);
+    }
+
+    // 3. Operations (Payment, CreateAccount, InvokeHostFunction details, generic body fallback)
+    let min_ops = lops.len().min(rops.len());
+    for i in 0..min_ops {
+        diff_decoded_operation_body(&lops[i].body, &rops[i].body, i, changes);
+    }
+
+    // 4. SorobanResources (instructions, disk_read_bytes, write_bytes)
+    if let (Some(lr), Some(rr)) = (lres, rres) {
+        diff_decoded_soroban_resources(lr, rr, changes);
+    }
+
+    // 5. Envelope signature bytes (same count, different content)
+    if lsigs.len() == rsigs.len() && lsigs != rsigs {
+        push_change(
+            changes,
+            "envelope.signatures",
+            ChangeKind::Modified,
+            DiffRisk::Info,
+            Some(format!("count={},sha256={}", lsigs.len(), xdr_sha256(left))),
+            Some(format!(
+                "count={},sha256={}",
+                rsigs.len(),
+                xdr_sha256(right)
+            )),
+            "Envelope signature bytes changed",
+        );
+    }
+}
+
+fn diff_decoded_preconditions_v2(
+    left: &Preconditions,
+    right: &Preconditions,
+    changes: &mut Vec<DiffChange>,
+) {
+    let (l_es, l_lb, l_msn, l_msa, l_mslg) = match left {
+        Preconditions::V2(v2) => (
+            v2.extra_signers.as_slice(),
+            v2.ledger_bounds.as_ref(),
+            v2.min_seq_num.as_ref(),
+            v2.min_seq_age.0,
+            v2.min_seq_ledger_gap,
+        ),
+        _ => (&[][..], None, None, 0, 0),
+    };
+    let (r_es, r_lb, r_msn, r_msa, r_mslg) = match right {
+        Preconditions::V2(v2) => (
+            v2.extra_signers.as_slice(),
+            v2.ledger_bounds.as_ref(),
+            v2.min_seq_num.as_ref(),
+            v2.min_seq_age.0,
+            v2.min_seq_ledger_gap,
+        ),
+        _ => (&[][..], None, None, 0, 0),
+    };
+
+    if l_es != r_es {
+        push_change(
+            changes,
+            "tx.preconditions.extra_signers",
+            ChangeKind::Modified,
+            DiffRisk::Critical,
+            Some(format!("count={}", l_es.len())),
+            Some(format!("count={}", r_es.len())),
+            "Preconditions V2 extra_signers changed",
+        );
+    }
+    if l_lb != r_lb {
+        let l_bounded = matches!(l_lb, Some(lb) if lb.max_ledger > 0);
+        let r_bounded = matches!(r_lb, Some(lb) if lb.max_ledger > 0);
+        let (risk, reason) = if l_bounded && !r_bounded {
+            (
+                DiffRisk::Critical,
+                "Preconditions V2 ledger_bounds upper bound removed or set to 0",
+            )
+        } else {
+            (DiffRisk::Elevated, "Preconditions V2 ledger_bounds changed")
+        };
+        push_change(
+            changes,
+            "tx.preconditions.ledger_bounds",
+            ChangeKind::Modified,
+            risk,
+            Some(format!("{l_lb:?}")),
+            Some(format!("{r_lb:?}")),
+            reason,
+        );
+    }
+    if l_msn != r_msn {
+        push_change(
+            changes,
+            "tx.preconditions.min_seq_num",
+            ChangeKind::Modified,
+            DiffRisk::Elevated,
+            Some(format!("{l_msn:?}")),
+            Some(format!("{r_msn:?}")),
+            "Preconditions V2 min_seq_num changed",
+        );
+    }
+    if l_msa != r_msa {
+        push_change(
+            changes,
+            "tx.preconditions.min_seq_age",
+            ChangeKind::Modified,
+            DiffRisk::Elevated,
+            Some(l_msa.to_string()),
+            Some(r_msa.to_string()),
+            "Preconditions V2 min_seq_age changed",
+        );
+    }
+    if l_mslg != r_mslg {
+        push_change(
+            changes,
+            "tx.preconditions.min_seq_ledger_gap",
+            ChangeKind::Modified,
+            DiffRisk::Elevated,
+            Some(l_mslg.to_string()),
+            Some(r_mslg.to_string()),
+            "Preconditions V2 min_seq_ledger_gap changed",
+        );
+    }
+}
+
+fn diff_decoded_operation_body(
+    left: &OperationBody,
+    right: &OperationBody,
+    index: usize,
+    changes: &mut Vec<DiffChange>,
+) {
+    let base = format!("tx.operations[{index}]");
+    match (left, right) {
+        (OperationBody::Payment(lp), OperationBody::Payment(rp)) => {
+            if lp.destination != rp.destination {
+                push_change(
+                    changes,
+                    format!("{base}.payment.destination"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(format!("{:?}", lp.destination)),
+                    Some(format!("{:?}", rp.destination)),
+                    "Payment destination changed",
+                );
+            }
+            if lp.asset != rp.asset {
+                push_change(
+                    changes,
+                    format!("{base}.payment.asset"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(format!("{:?}", lp.asset)),
+                    Some(format!("{:?}", rp.asset)),
+                    "Payment asset changed",
+                );
+            }
+            if lp.amount != rp.amount {
+                let (risk, reason) = if rp.amount > lp.amount {
+                    (DiffRisk::Critical, "Payment amount increased")
+                } else {
+                    (DiffRisk::Elevated, "Payment amount decreased")
+                };
+                push_change(
+                    changes,
+                    format!("{base}.payment.amount"),
+                    ChangeKind::Modified,
+                    risk,
+                    Some(lp.amount.to_string()),
+                    Some(rp.amount.to_string()),
+                    reason,
+                );
+            }
+        }
+        (OperationBody::CreateAccount(lc), OperationBody::CreateAccount(rc)) => {
+            if lc.destination != rc.destination {
+                push_change(
+                    changes,
+                    format!("{base}.create_account.destination"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(format!("{:?}", lc.destination)),
+                    Some(format!("{:?}", rc.destination)),
+                    "CreateAccount destination changed",
+                );
+            }
+            if lc.starting_balance != rc.starting_balance {
+                let (risk, reason) = if rc.starting_balance > lc.starting_balance {
+                    (
+                        DiffRisk::Critical,
+                        "CreateAccount starting balance increased",
+                    )
+                } else {
+                    (
+                        DiffRisk::Elevated,
+                        "CreateAccount starting balance decreased",
+                    )
+                };
+                push_change(
+                    changes,
+                    format!("{base}.create_account.starting_balance"),
+                    ChangeKind::Modified,
+                    risk,
+                    Some(lc.starting_balance.to_string()),
+                    Some(rc.starting_balance.to_string()),
+                    reason,
+                );
+            }
+        }
+        (OperationBody::InvokeHostFunction(li), OperationBody::InvokeHostFunction(ri)) => {
+            diff_decoded_host_function(
+                &li.host_function,
+                &ri.host_function,
+                &format!("{base}.body.invoke_host_function"),
+                changes,
+            );
+            let min_auth = li.auth.len().min(ri.auth.len());
+            for j in 0..min_auth {
+                diff_decoded_auth_entry(
+                    &li.auth[j],
+                    &ri.auth[j],
+                    &format!("{base}.auth[{j}]"),
+                    changes,
+                );
+            }
+        }
+        (
+            OperationBody::AccountMerge(_)
+            | OperationBody::SetOptions(_)
+            | OperationBody::ChangeTrust(_)
+            | OperationBody::Clawback(_)
+            | OperationBody::ClawbackClaimableBalance(_),
+            _,
+        ) => {
+            // Already modeled in IR diff; canonical catch-all covers any residual edge.
+        }
+        _ => {
+            if std::mem::discriminant(left) == std::mem::discriminant(right) && left != right {
+                push_change(
+                    changes,
+                    format!("{base}.body"),
+                    ChangeKind::Modified,
+                    DiffRisk::Elevated,
+                    Some(xdr_sha256(left)),
+                    Some(xdr_sha256(right)),
+                    "Operation body parameters changed",
+                );
+            }
+        }
+    }
+}
+
+fn diff_decoded_host_function(
+    left: &HostFunction,
+    right: &HostFunction,
+    path: &str,
+    changes: &mut Vec<DiffChange>,
+) {
+    match (left, right) {
+        (HostFunction::InvokeContract(la), HostFunction::InvokeContract(ra)) => {
+            if la.args != ra.args {
+                push_change(
+                    changes,
+                    format!("{path}.args"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.args)),
+                    Some(xdr_sha256(&ra.args)),
+                    "Soroban InvokeContract arguments (ScVal) changed",
+                );
+            }
+        }
+        (HostFunction::CreateContract(la), HostFunction::CreateContract(ra)) => {
+            if la.contract_id_preimage != ra.contract_id_preimage {
+                push_change(
+                    changes,
+                    format!("{path}.contract_id_preimage"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.contract_id_preimage)),
+                    Some(xdr_sha256(&ra.contract_id_preimage)),
+                    "CreateContract contract_id_preimage changed",
+                );
+            }
+            if la.executable != ra.executable {
+                push_change(
+                    changes,
+                    format!("{path}.executable"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.executable)),
+                    Some(xdr_sha256(&ra.executable)),
+                    "CreateContract executable (Wasm hash or ExternalRef) changed",
+                );
+            }
+        }
+        (HostFunction::CreateContractV2(la), HostFunction::CreateContractV2(ra)) => {
+            if la.contract_id_preimage != ra.contract_id_preimage {
+                push_change(
+                    changes,
+                    format!("{path}.contract_id_preimage"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.contract_id_preimage)),
+                    Some(xdr_sha256(&ra.contract_id_preimage)),
+                    "CreateContractV2 contract_id_preimage changed",
+                );
+            }
+            if la.executable != ra.executable {
+                push_change(
+                    changes,
+                    format!("{path}.executable"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.executable)),
+                    Some(xdr_sha256(&ra.executable)),
+                    "CreateContractV2 executable (Wasm hash or ExternalRef) changed",
+                );
+            }
+            if la.constructor_args != ra.constructor_args {
+                push_change(
+                    changes,
+                    format!("{path}.constructor_args"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.constructor_args)),
+                    Some(xdr_sha256(&ra.constructor_args)),
+                    "CreateContractV2 constructor_args changed",
+                );
+            }
+        }
+        (HostFunction::UploadContractWasm(lb), HostFunction::UploadContractWasm(rb))
+            if lb != rb =>
+        {
+            push_change(
+                changes,
+                format!("{path}.wasm_bytes"),
+                ChangeKind::Modified,
+                DiffRisk::Critical,
+                Some(hex::encode(Sha256::digest(lb.as_slice()))),
+                Some(hex::encode(Sha256::digest(rb.as_slice()))),
+                "UploadContractWasm bytecode changed",
+            );
+        }
+        _ => {}
+    }
+}
+
+fn diff_decoded_auth_entry(
+    left: &SorobanAuthorizationEntry,
+    right: &SorobanAuthorizationEntry,
+    path: &str,
+    changes: &mut Vec<DiffChange>,
+) {
+    diff_decoded_auth_invocation(
+        &left.root_invocation,
+        &right.root_invocation,
+        &format!("{path}.root_invocation"),
+        changes,
+    );
+}
+
+fn diff_decoded_auth_invocation(
+    left: &SorobanAuthorizedInvocation,
+    right: &SorobanAuthorizedInvocation,
+    path: &str,
+    changes: &mut Vec<DiffChange>,
+) {
+    match (&left.function, &right.function) {
+        (SorobanAuthorizedFunction::ContractFn(la), SorobanAuthorizedFunction::ContractFn(ra)) => {
+            if la.args != ra.args {
+                push_change(
+                    changes,
+                    format!("{path}.args"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.args)),
+                    Some(xdr_sha256(&ra.args)),
+                    "SorobanAuthorizedInvocation ContractFn arguments (ScVal) changed",
+                );
+            }
+        }
+        (
+            SorobanAuthorizedFunction::CreateContractHostFn(la),
+            SorobanAuthorizedFunction::CreateContractHostFn(ra),
+        ) => {
+            if la.contract_id_preimage != ra.contract_id_preimage {
+                push_change(
+                    changes,
+                    format!("{path}.contract_id_preimage"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.contract_id_preimage)),
+                    Some(xdr_sha256(&ra.contract_id_preimage)),
+                    "Authorized CreateContractHostFn contract_id_preimage changed",
+                );
+            }
+            if la.executable != ra.executable {
+                push_change(
+                    changes,
+                    format!("{path}.executable"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.executable)),
+                    Some(xdr_sha256(&ra.executable)),
+                    "Authorized CreateContractHostFn executable changed",
+                );
+            }
+        }
+        (
+            SorobanAuthorizedFunction::CreateContractV2HostFn(la),
+            SorobanAuthorizedFunction::CreateContractV2HostFn(ra),
+        ) => {
+            if la.contract_id_preimage != ra.contract_id_preimage {
+                push_change(
+                    changes,
+                    format!("{path}.contract_id_preimage"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.contract_id_preimage)),
+                    Some(xdr_sha256(&ra.contract_id_preimage)),
+                    "Authorized CreateContractV2HostFn contract_id_preimage changed",
+                );
+            }
+            if la.executable != ra.executable {
+                push_change(
+                    changes,
+                    format!("{path}.executable"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.executable)),
+                    Some(xdr_sha256(&ra.executable)),
+                    "Authorized CreateContractV2HostFn executable changed",
+                );
+            }
+            if la.constructor_args != ra.constructor_args {
+                push_change(
+                    changes,
+                    format!("{path}.constructor_args"),
+                    ChangeKind::Modified,
+                    DiffRisk::Critical,
+                    Some(xdr_sha256(&la.constructor_args)),
+                    Some(xdr_sha256(&ra.constructor_args)),
+                    "Authorized CreateContractV2HostFn constructor_args changed",
+                );
+            }
+        }
+        _ => {}
+    }
+
+    let min_sub = left.sub_invocations.len().min(right.sub_invocations.len());
+    for i in 0..min_sub {
+        diff_decoded_auth_invocation(
+            &left.sub_invocations[i],
+            &right.sub_invocations[i],
+            &format!("{path}.sub_invocations[{i}]"),
+            changes,
+        );
+    }
+}
+
+fn diff_decoded_soroban_resources(
+    left: &SorobanResources,
+    right: &SorobanResources,
+    changes: &mut Vec<DiffChange>,
+) {
+    if left.instructions != right.instructions {
+        let (risk, reason) = if right.instructions > left.instructions {
+            (DiffRisk::Elevated, "Soroban CPU instructions increased")
+        } else {
+            (DiffRisk::Low, "Soroban CPU instructions decreased")
+        };
+        push_change(
+            changes,
+            "tx.soroban.resources.instructions",
+            ChangeKind::Modified,
+            risk,
+            Some(left.instructions.to_string()),
+            Some(right.instructions.to_string()),
+            reason,
+        );
+    }
+    if left.disk_read_bytes != right.disk_read_bytes {
+        let (risk, reason) = if right.disk_read_bytes > left.disk_read_bytes {
+            (DiffRisk::Elevated, "Soroban disk_read_bytes increased")
+        } else {
+            (DiffRisk::Low, "Soroban disk_read_bytes decreased")
+        };
+        push_change(
+            changes,
+            "tx.soroban.resources.disk_read_bytes",
+            ChangeKind::Modified,
+            risk,
+            Some(left.disk_read_bytes.to_string()),
+            Some(right.disk_read_bytes.to_string()),
+            reason,
+        );
+    }
+    if left.write_bytes != right.write_bytes {
+        let (risk, reason) = if right.write_bytes > left.write_bytes {
+            (DiffRisk::Elevated, "Soroban write_bytes increased")
+        } else {
+            (DiffRisk::Low, "Soroban write_bytes decreased")
+        };
+        push_change(
+            changes,
+            "tx.soroban.resources.write_bytes",
+            ChangeKind::Modified,
+            risk,
+            Some(left.write_bytes.to_string()),
+            Some(right.write_bytes.to_string()),
+            reason,
+        );
+    }
 }
 
 /// Compare two canonical `InspectionReport` values and produce a deterministic `DiffReport`.
