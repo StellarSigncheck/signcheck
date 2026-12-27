@@ -1,0 +1,19 @@
+[package]
+name = "signcheck-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+signcheck-policy = { path = "../signcheck-policy" }
+signcheck-xdr = { path = "../signcheck-xdr" }
+stellar-strkey.workspace = true
+stellar-xdr.workspace = true
+thiserror.workspace = true
+ureq = { version = "2.12", default-features = false, features = ["tls", "json"] }
