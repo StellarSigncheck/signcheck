@@ -10,9 +10,12 @@ use signcheck_policy::{
     evaluate, EvalError, EvalOptions, Finding, Policy, PolicyError, Severity, Verdict,
 };
 use signcheck_report::{render_human, render_json, render_sarif, Report, ReportError};
+use signcheck_rpc::{
+    enrich_inspection, RpcClient, RpcConfig, RpcEnrichmentReport, RpcError, DEFAULT_RPC_TIMEOUT_MS,
+};
 use signcheck_xdr::{
-    diff_bytes_with_reports, inspect_reader, read_bounded, DiffOptions, DiffReport, DiffRisk,
-    InputFormat, NetworkAlias, NetworkContext, PayloadType, SigncheckXdrError,
+    diff_bytes_with_reports, inspect_bytes, inspect_reader, read_bounded, DiffOptions, DiffReport,
+    DiffRisk, InputFormat, NetworkAlias, NetworkContext, PayloadType, SigncheckXdrError,
     MAX_BASE64_INPUT_BYTES, MAX_BINARY_INPUT_BYTES,
 };
 
@@ -57,6 +60,22 @@ enum Commands {
         /// Write output safely to a file (refuses symlinks, atomic rename).
         #[arg(long)]
         out: Option<PathBuf>,
+
+        /// Opt-in read-only Soroban RPC URL (offline by default when omitted).
+        #[arg(long)]
+        rpc_url: Option<String>,
+
+        /// Timeout in milliseconds for opt-in RPC calls (default 5000, max 30000).
+        #[arg(long, default_value_t = DEFAULT_RPC_TIMEOUT_MS)]
+        rpc_timeout_ms: u64,
+
+        /// Optional HTTP header for RPC calls ('Name: Value'); falls back to SIGNCHECK_RPC_HEADER.
+        #[arg(long)]
+        rpc_header: Option<String>,
+
+        /// Allow plain http:// only for loopback RPC URLs (127.0.0.1, ::1, localhost).
+        #[arg(long)]
+        allow_insecure_http: bool,
     },
 
     /// Evaluate an XDR payload against a TOML v1 policy file offline.
@@ -99,6 +118,22 @@ enum Commands {
         /// Write output safely to a file (refuses symlinks, atomic rename).
         #[arg(long)]
         out: Option<PathBuf>,
+
+        /// Opt-in read-only Soroban RPC URL (offline by default when omitted).
+        #[arg(long)]
+        rpc_url: Option<String>,
+
+        /// Timeout in milliseconds for opt-in RPC calls (default 5000, max 30000).
+        #[arg(long, default_value_t = DEFAULT_RPC_TIMEOUT_MS)]
+        rpc_timeout_ms: u64,
+
+        /// Optional HTTP header for RPC calls ('Name: Value'); falls back to SIGNCHECK_RPC_HEADER.
+        #[arg(long)]
+        rpc_header: Option<String>,
+
+        /// Allow plain http:// only for loopback RPC URLs (127.0.0.1, ::1, localhost).
+        #[arg(long)]
+        allow_insecure_http: bool,
     },
 
     /// Compare two unsigned or partially signed XDR payloads offline.
@@ -243,6 +278,7 @@ enum CliError {
     Policy(PolicyError),
     Eval(EvalError),
     Report(ReportError),
+    Rpc(RpcError),
     Io(io::Error),
 }
 
@@ -253,6 +289,7 @@ impl CliError {
             Self::Policy(e) => e.code(),
             Self::Eval(e) => e.code(),
             Self::Report(_) => "ERR_REPORT_SERIALIZE",
+            Self::Rpc(e) => e.code(),
             Self::Io(_) => "ERR_IO",
         }
     }
@@ -262,6 +299,7 @@ impl CliError {
             Self::Xdr(e) => e.exit_code() as u8,
             Self::Policy(e) => e.exit_code() as u8,
             Self::Eval(e) => e.exit_code() as u8,
+            Self::Rpc(e) => e.exit_code(),
             Self::Report(_) | Self::Io(_) => 1,
         }
     }
@@ -272,8 +310,15 @@ impl CliError {
             Self::Policy(e) => e.to_string(),
             Self::Eval(e) => e.to_string(),
             Self::Report(e) => e.to_string(),
+            Self::Rpc(e) => e.to_string(),
             Self::Io(e) => e.to_string(),
         }
+    }
+}
+
+impl From<RpcError> for CliError {
+    fn from(e: RpcError) -> Self {
+        Self::Rpc(e)
     }
 }
 
@@ -326,10 +371,28 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             network_passphrase,
             format,
             out,
+            rpc_url,
+            rpc_timeout_ms,
+            rpc_header,
+            allow_insecure_http,
         } => {
             let net_ctx = NetworkContext::resolve(network.map(Into::into), network_passphrase)?;
-            let insp = read_and_inspect(&input, input_format, payload_type, &net_ctx, version)?;
-            let report = Report::from_inspection(insp);
+            let (insp, rpc_enrichment) = inspect_with_optional_rpc(
+                &input,
+                input_format,
+                payload_type,
+                &net_ctx,
+                version,
+                rpc_url.as_deref(),
+                rpc_timeout_ms,
+                rpc_header.as_deref(),
+                allow_insecure_http,
+            )?;
+            let mut report = Report::from_inspection(insp);
+            if let Some(enr) = rpc_enrichment {
+                report = report
+                    .with_rpc_enrichment(serde_json::to_value(&enr).map_err(ReportError::from)?);
+            }
             let rendered = match format {
                 InspectOutputFormat::Human => render_human(&report),
                 InspectOutputFormat::Json => render_json(&report)?,
@@ -348,23 +411,48 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             fail_on_warn,
             format,
             out,
+            rpc_url,
+            rpc_timeout_ms,
+            rpc_header,
+            allow_insecure_http,
         } => {
             let policy = Policy::from_file(&policy_path)?;
             let net_ctx = NetworkContext::resolve(network.map(Into::into), network_passphrase)?;
-            let insp = read_and_inspect(&input, input_format, payload_type, &net_ctx, version)?;
+            let (insp, rpc_enrichment) = inspect_with_optional_rpc(
+                &input,
+                input_format,
+                payload_type,
+                &net_ctx,
+                version,
+                rpc_url.as_deref(),
+                rpc_timeout_ms,
+                rpc_header.as_deref(),
+                allow_insecure_http,
+            )?;
+            let effective_ref_ledger =
+                reference_ledger.or_else(|| rpc_enrichment.as_ref().map(|e| e.ledger_sequence));
+            let cap85_resolutions = rpc_enrichment
+                .as_ref()
+                .map(|e| e.cap85_resolutions.clone())
+                .unwrap_or_default();
             let eval = evaluate(
                 &policy,
                 &insp,
                 EvalOptions {
                     fail_on_warn,
-                    reference_ledger,
+                    reference_ledger: effective_ref_ledger,
+                    cap85_resolutions,
                 },
             )?;
             let exit_code = match eval.verdict {
                 Verdict::Pass => 0,
                 Verdict::Block => 2,
             };
-            let report = Report::from_check(insp, eval);
+            let mut report = Report::from_check(insp, eval);
+            if let Some(enr) = rpc_enrichment {
+                report = report
+                    .with_rpc_enrichment(serde_json::to_value(&enr).map_err(ReportError::from)?);
+            }
             let rendered = match format {
                 CheckOutputFormat::Human => render_human(&report),
                 CheckOutputFormat::Json => render_json(&report)?,
@@ -518,6 +606,65 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             }
         },
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn inspect_with_optional_rpc(
+    input: &str,
+    input_format: CliInputFormat,
+    payload_type: CliPayloadType,
+    net_ctx: &NetworkContext,
+    version: &str,
+    rpc_url: Option<&str>,
+    rpc_timeout_ms: u64,
+    rpc_header: Option<&str>,
+    allow_insecure_http: bool,
+) -> Result<(signcheck_xdr::InspectionReport, Option<RpcEnrichmentReport>), CliError> {
+    let Some(url) = rpc_url else {
+        let insp = read_and_inspect(input, input_format, payload_type, net_ctx, version)?;
+        return Ok((insp, None));
+    };
+
+    let raw = read_raw_input(input, input_format)?;
+    let mut insp = inspect_bytes(
+        &raw,
+        input_format.into(),
+        payload_type.into(),
+        net_ctx,
+        version,
+    )?;
+
+    let mut headers = Vec::new();
+    let env_header = std::env::var("SIGNCHECK_RPC_HEADER").ok();
+    if let Some(raw_hdr) = rpc_header.or(env_header.as_deref()) {
+        if !raw_hdr.trim().is_empty() {
+            headers.push(RpcConfig::parse_header(raw_hdr)?);
+        }
+    }
+
+    let client = RpcClient::new(RpcConfig {
+        url: url.to_string(),
+        timeout_ms: rpc_timeout_ms,
+        headers,
+        allow_insecure_http,
+    })?;
+
+    let enrichment = enrich_inspection(&client, &insp, net_ctx)?;
+    if !net_ctx.is_network_aware() && !enrichment.passphrase.is_empty() {
+        let rpc_net = NetworkContext::resolve(None, Some(enrichment.passphrase.clone()))?;
+        insp = inspect_bytes(
+            &raw,
+            input_format.into(),
+            payload_type.into(),
+            &rpc_net,
+            version,
+        )?;
+        insp.network_context.source = "rpc";
+    }
+    insp.coverage.rpc_enriched = true;
+    insp.analysis_mode = "rpc_enriched";
+
+    Ok((insp, Some(enrichment)))
 }
 
 fn read_raw_input(input: &str, input_format: CliInputFormat) -> Result<Vec<u8>, SigncheckXdrError> {

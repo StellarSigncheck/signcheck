@@ -132,7 +132,44 @@ pub struct RulesConfig {
     pub cap84_muxed_contracts: Option<Cap84RuleConfig>,
     /// SC-CAP85-001: Externally managed executable reference (owner + tag).
     #[serde(default)]
-    pub cap85_external_executables: Option<SimpleRuleConfig>,
+    pub cap85_external_executables: Option<Cap85RuleConfig>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cap85OnResolved {
+    Allow,
+    Warn,
+    #[default]
+    Block,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Cap85RuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default)]
+    pub on_resolved: Cap85OnResolved,
+    #[serde(default)]
+    pub allowed_owners: Vec<String>,
+    #[serde(default)]
+    pub allowed_wasm_hashes: Vec<String>,
+    #[serde(default)]
+    pub blocked_wasm_hashes: Vec<String>,
+}
+
+impl Cap85RuleConfig {
+    pub fn effective_indeterminate_action(&self) -> IndeterminateAction {
+        self.on_indeterminate.unwrap_or(match self.severity {
+            Severity::Block => IndeterminateAction::Block,
+            Severity::Warn | Severity::Info => IndeterminateAction::Warn,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -474,5 +511,48 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
         }
     }
 
+    if let Some(cap85) = &rules.cap85_external_executables {
+        for owner in &cap85.allowed_owners {
+            validate_owner_strkey("rules.cap85_external_executables.allowed_owners", owner)?;
+        }
+        for h in &cap85.allowed_wasm_hashes {
+            validate_wasm_hash_hex("rules.cap85_external_executables.allowed_wasm_hashes", h)?;
+        }
+        for h in &cap85.blocked_wasm_hashes {
+            validate_wasm_hash_hex("rules.cap85_external_executables.blocked_wasm_hashes", h)?;
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_owner_strkey(field: &str, value: &str) -> Result<(), PolicyError> {
+    if value.starts_with('S') && value.len() == 56 {
+        return Err(PolicyError::InvalidValue {
+            field: field.to_string(),
+            detail: "secret keys (S...) are strictly forbidden in policies".to_string(),
+        });
+    }
+    let parsed = Strkey::from_string(value).map_err(|_| PolicyError::InvalidStrkey {
+        field: field.to_string(),
+        value: value.to_string(),
+    })?;
+    match parsed {
+        Strkey::PublicKeyEd25519(_) | Strkey::Contract(_) => Ok(()),
+        _ => Err(PolicyError::InvalidValue {
+            field: field.to_string(),
+            detail: format!("expected a G... account or C... contract strkey, got '{value}'"),
+        }),
+    }
+}
+
+fn validate_wasm_hash_hex(field: &str, value: &str) -> Result<(), PolicyError> {
+    let valid = value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    if !valid {
+        return Err(PolicyError::InvalidValue {
+            field: field.to_string(),
+            detail: format!("expected 64-character hex Wasm hash, got '{value}'"),
+        });
+    }
     Ok(())
 }

@@ -4,6 +4,7 @@ members = [
     "crates/signcheck-xdr",
     "crates/signcheck-policy",
     "crates/signcheck-report",
+    "crates/signcheck-rpc",
     "crates/signcheck-cli",
 ]
 exclude = ["fuzz"]

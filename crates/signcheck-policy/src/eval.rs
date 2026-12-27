@@ -5,7 +5,9 @@ use signcheck_xdr::{
 };
 
 use crate::error::EvalError;
-use crate::schema::{IndeterminateAction, Policy, Severity, SUPPORTED_SCHEMA_VERSION};
+use crate::schema::{
+    Cap85OnResolved, IndeterminateAction, Policy, Severity, SUPPORTED_SCHEMA_VERSION,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -22,11 +24,35 @@ pub enum Verdict {
     Block,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum Cap85ResolutionStatus {
+    Resolved,
+    IndeterminateMissingEntry,
+    IndeterminateInvalidValue,
+    IndeterminateMissingCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Cap85ResolutionResult {
+    pub xdr_path: String,
+    pub owner: String,
+    pub tag: String,
+    pub status: Cap85ResolutionStatus,
+    pub resolved_wasm_hash: Option<String>,
+    pub code_exists: bool,
+    pub code_live_until_ledger: Option<u32>,
+    pub resolved_at_ledger: u32,
+    pub external_ref_mutable: bool,
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct EvalOptions {
     pub fail_on_warn: bool,
     /// Optional operator-supplied reference ledger for relative Soroban auth expiration checks.
     pub reference_ledger: Option<u32>,
+    /// Optional read-only RPC CAP-85 external executable resolution results.
+    pub cap85_resolutions: Vec<Cap85ResolutionResult>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -906,31 +932,179 @@ pub fn evaluate(
         }
     }
 
-    // SC-CAP85-001: Externally managed executable reference (unresolved offline -> Indeterminate, never Pass)
+    // SC-CAP85-001: Externally managed executable reference
     if let Some(cfg) = &rules.cap85_external_executables {
         if cfg.enabled {
-            let mut status = RuleStatus::Pass;
+            let mut has_hard_fail = false;
+            let mut has_indeterminate = false;
+            let mut has_warn = false;
+            let allowed_hashes: Vec<String> = cfg
+                .allowed_wasm_hashes
+                .iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect();
+            let blocked_hashes: Vec<String> = cfg
+                .blocked_wasm_hashes
+                .iter()
+                .map(|h| h.to_ascii_lowercase())
+                .collect();
+
             for cap85 in &report.observations.cap85_executables {
-                status = RuleStatus::Indeterminate;
-                let reason = format!(
-                    "CAP-85 external executable (owner={}, tag='{}') cannot be resolved to a Wasm hash offline",
-                    cap85.executable_owner, cap85.tag
-                );
-                findings.push(Finding {
-                    rule_id: "SC-CAP85-001".to_string(),
-                    severity: cfg.severity,
-                    status: RuleStatus::Indeterminate,
-                    message: reason.clone(),
-                    xdr_path: cap85.xdr_path.clone(),
-                    actual_value: Some(format!("{}:{}", cap85.executable_owner, cap85.tag)),
-                    expected_value: Some("verified immutable Wasm hash".to_string()),
-                    evidence_class: EvidenceClass::Unknown,
-                    unresolved_reason: Some(reason),
+                let matched = options.cap85_resolutions.iter().find(|r| {
+                    r.xdr_path == cap85.xdr_path
+                        && r.owner == cap85.executable_owner
+                        && r.tag == cap85.tag
                 });
+
+                match matched {
+                    Some(res)
+                        if res.status == Cap85ResolutionStatus::Resolved
+                            && res.resolved_wasm_hash.is_some() =>
+                    {
+                        let hash = res
+                            .resolved_wasm_hash
+                            .as_deref()
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if blocked_hashes.contains(&hash) {
+                            has_hard_fail = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CAP85-001".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "CAP-85 external executable resolved to blocked Wasm hash {hash} at ledger {}",
+                                    res.resolved_at_ledger
+                                ),
+                                xdr_path: cap85.xdr_path.clone(),
+                                actual_value: Some(hash),
+                                expected_value: Some("not in blocked_wasm_hashes".to_string()),
+                                evidence_class: EvidenceClass::PolicyConfig,
+                                unresolved_reason: None,
+                            });
+                        } else if !cfg.allowed_owners.is_empty()
+                            && !cfg
+                                .allowed_owners
+                                .iter()
+                                .any(|o| o == &cap85.executable_owner)
+                        {
+                            has_hard_fail = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CAP85-001".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "CAP-85 external executable owner {} is not in allowed_owners",
+                                    cap85.executable_owner
+                                ),
+                                xdr_path: cap85.xdr_path.clone(),
+                                actual_value: Some(cap85.executable_owner.clone()),
+                                expected_value: Some("owner in allowed_owners".to_string()),
+                                evidence_class: EvidenceClass::PolicyConfig,
+                                unresolved_reason: None,
+                            });
+                        } else if !allowed_hashes.is_empty() && !allowed_hashes.contains(&hash) {
+                            has_hard_fail = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CAP85-001".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "CAP-85 external executable resolved to Wasm hash {hash} which is not in allowed_wasm_hashes"
+                                ),
+                                xdr_path: cap85.xdr_path.clone(),
+                                actual_value: Some(hash),
+                                expected_value: Some("hash in allowed_wasm_hashes".to_string()),
+                                evidence_class: EvidenceClass::PolicyConfig,
+                                unresolved_reason: None,
+                            });
+                        } else {
+                            match cfg.on_resolved {
+                                Cap85OnResolved::Block => {
+                                    has_hard_fail = true;
+                                    findings.push(Finding {
+                                        rule_id: "SC-CAP85-001".to_string(),
+                                        severity: cfg.severity,
+                                        status: RuleStatus::Fail,
+                                        message: format!(
+                                            "CAP-85 external executable resolved to {hash} at ledger {} but policy sets on_resolved = block",
+                                            res.resolved_at_ledger
+                                        ),
+                                        xdr_path: cap85.xdr_path.clone(),
+                                        actual_value: Some(hash),
+                                        expected_value: Some(
+                                            "on_resolved = allow or warn".to_string(),
+                                        ),
+                                        evidence_class: EvidenceClass::PolicyConfig,
+                                        unresolved_reason: None,
+                                    });
+                                }
+                                Cap85OnResolved::Warn => {
+                                    has_warn = true;
+                                    findings.push(Finding {
+                                        rule_id: "SC-CAP85-001".to_string(),
+                                        severity: Severity::Warn,
+                                        status: RuleStatus::Fail,
+                                        message: format!(
+                                            "CAP-85 external executable resolved to {hash} at ledger {} (mutable external ref; TOCTOU boundary applies)",
+                                            res.resolved_at_ledger
+                                        ),
+                                        xdr_path: cap85.xdr_path.clone(),
+                                        actual_value: Some(hash),
+                                        expected_value: Some(
+                                            "immutable Wasm hash or accepted TOCTOU risk"
+                                                .to_string(),
+                                        ),
+                                        evidence_class: EvidenceClass::PolicyConfig,
+                                        unresolved_reason: None,
+                                    });
+                                }
+                                Cap85OnResolved::Allow => {}
+                            }
+                        }
+                    }
+                    other => {
+                        has_indeterminate = true;
+                        let reason = match other {
+                            Some(res) => format!(
+                                "CAP-85 external executable (owner={}, tag='{}') resolution indeterminate ({:?}) at ledger {}",
+                                cap85.executable_owner, cap85.tag, res.status, res.resolved_at_ledger
+                            ),
+                            None => format!(
+                                "CAP-85 external executable (owner={}, tag='{}') cannot be resolved to a Wasm hash offline",
+                                cap85.executable_owner, cap85.tag
+                            ),
+                        };
+                        findings.push(Finding {
+                            rule_id: "SC-CAP85-001".to_string(),
+                            severity: cfg.severity,
+                            status: RuleStatus::Indeterminate,
+                            message: reason.clone(),
+                            xdr_path: cap85.xdr_path.clone(),
+                            actual_value: Some(format!("{}:{}", cap85.executable_owner, cap85.tag)),
+                            expected_value: Some("verified immutable Wasm hash".to_string()),
+                            evidence_class: EvidenceClass::Unknown,
+                            unresolved_reason: Some(reason),
+                        });
+                    }
+                }
             }
+
+            let (status, effective_severity) = if has_hard_fail && cfg.severity == Severity::Block {
+                (RuleStatus::Fail, Severity::Block)
+            } else if has_indeterminate {
+                (RuleStatus::Indeterminate, cfg.severity)
+            } else if has_hard_fail {
+                (RuleStatus::Fail, cfg.severity)
+            } else if has_warn {
+                (RuleStatus::Fail, Severity::Warn)
+            } else {
+                (RuleStatus::Pass, cfg.severity)
+            };
+
             rule_results.push(RuleResult {
                 rule_id: "SC-CAP85-001".to_string(),
-                severity: cfg.severity,
+                severity: effective_severity,
                 status,
                 on_indeterminate: cfg.effective_indeterminate_action(),
             });

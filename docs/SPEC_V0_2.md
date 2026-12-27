@@ -3,7 +3,7 @@
 This document defines the v0.2.0 feature set for `stellar-signcheck`. It is split into two milestones:
 
 - **Milestone 8A (Implemented):** Deterministic offline `diff` command, risk-delta classifier, optional `--policy` regression delta, and `fuzz_diff_pair` fuzz target.
-- **Milestone 8B (Planned, Not Yet Implemented):** Opt-in `--rpc-url` enrichment for read-only Soroban RPC lookups, including CAP-85 external executable Wasm hash resolution.
+- **Milestone 8B (Implemented):** Opt-in `--rpc-url` enrichment (`crates/signcheck-rpc`) for read-only Soroban RPC lookups, including two-pass CAP-85 external executable Wasm hash resolution and additive `[rules.cap85_external_executables]` policy evaluation.
 
 ---
 
@@ -67,11 +67,39 @@ After running domain-specific IR and decoded-XDR comparisons, the engine clones 
 
 ---
 
-## 2. Milestone 8B: Opt-In `--rpc-url` Enrichment (Planned, Not Yet Implemented)
+## 2. Milestone 8B: Opt-In `--rpc-url` Enrichment (Implemented)
 
-Milestone 8B is planned for a subsequent PR and is **not** shipped in Milestone 8A:
+Milestone 8B adds strictly opt-in, read-only Soroban RPC enrichment isolated in `crates/signcheck-rpc` (`ureq` + pure-Rust `rustls`; zero `tokio`, zero `openssl-sys`). Core crates (`signcheck-xdr`, `signcheck-policy`, `signcheck-report`) remain 100% synchronous and free of HTTP/TLS/async dependencies.
 
-- Strictly opt-in via `--rpc-url <URL>` (offline remains the default; zero network calls when omitted).
-- Isolated in a dedicated crate so `signcheck-xdr` and `signcheck-policy` remain synchronous and free of HTTP/TLS dependencies.
-- Read-only Soroban RPC queries (`getLedgerEntries`) to resolve CAP-85 `ContractExecutable::ExternalRef` `(executable_owner, tag)` references to their underlying Wasm hash and evaluate against policy allowlists.
-- Never submits transactions (`sendTransaction` remains permanently prohibited).
+### CLI Opt-In Flags (`inspect` and `check`)
+
+- `--rpc-url <URL>`: Enables read-only RPC enrichment. Offline remains the default with zero network calls when omitted.
+- `--rpc-timeout-ms <MS>`: Request timeout in milliseconds (default `5000`, hard cap `30000`; `0` or `> 30000` exits `3`).
+- `--rpc-header <HEADER>`: Optional HTTP header (`Name: Value`; falls back to `SIGNCHECK_RPC_HEADER`). Values are redacted in `Debug` output and never emitted in stdout, stderr, JSON, human, or SARIF reports.
+- `--allow-insecure-http`: Permits plain `http://` only for loopback hosts (`127.0.0.1`, `[::1]`, `localhost`). Non-loopback `http://` is always rejected with exit `3`.
+
+### Transport Hardening & Read-Only Method Allowlist
+
+- Redirects are disabled (`redirects(0)` -> fail closed on 3xx).
+- Response bodies are hard-capped at `2 MiB` (`2_097_152` bytes).
+- `getLedgerEntries` batches are capped at `25` ledger keys per call.
+- Only `getNetwork`, `getLatestLedger`, and `getLedgerEntries` are representable in the internal `RpcMethod` enum (`sendTransaction` and `simulateTransaction` are structurally impossible).
+
+### Two-Pass CAP-85 External Executable Resolution
+
+1. **Pass 1 (`LedgerKey::ContractData`):** Queries persistent contract data for `(owner, ScVal::ExecutableTag(ScString(tag)))`. Missing/expired entries yield `INDETERMINATE_MISSING_ENTRY`; non-32-byte values yield `INDETERMINATE_INVALID_VALUE`.
+2. **Pass 2 (`LedgerKey::ContractCode`):** Verifies the resolved 32-byte Wasm hash exists and is live at `latest_ledger`. Missing/expired code yields `INDETERMINATE_MISSING_CODE`; live code yields `RESOLVED` with `external_ref_mutable: true` (documenting the ongoing TOCTOU mutability boundary at `resolved_at_ledger`).
+
+### Additive `[rules.cap85_external_executables]` Policy Fields
+
+- `on_resolved`: `"block"` (default, preserving v0.1.0 fail-closed behavior) | `"warn"` | `"allow"`.
+- `allowed_owners`: optional list of `G...` or `C...` StrKeys.
+- `allowed_wasm_hashes`: optional list of 64-char hex Wasm hashes.
+- `blocked_wasm_hashes`: optional list of 64-char hex Wasm hashes (denylist always wins over allowlist).
+
+### Report `rpc_enrichment` Object
+
+Offline reports emit `"rpc_enrichment": null`. Enriched reports populate:
+- `rpc_url_sanitized`, `rpc_protocol_version`, `network_id`, `ledger_sequence`, `ledger_hash`
+- `cap85_resolutions`: array of `{ xdr_path, owner, tag, status, resolved_wasm_hash, code_exists, code_live_until_ledger, resolved_at_ledger, external_ref_mutable }`
+- `source_account_context` (optional, when `SetOptions` is present): `{ account_id, master_weight, low_threshold, med_threshold, high_threshold, signer_count }`

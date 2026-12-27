@@ -82,7 +82,9 @@ fn cli_inspect_offline_stdin_json_and_network_conflict() {
 }
 
 #[test]
-fn cargo_lock_contains_zero_http_client_crates() {
+fn core_crates_contain_zero_http_or_async_deps() {
+    use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
     let lock_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
@@ -90,10 +92,80 @@ fn cargo_lock_contains_zero_http_client_crates() {
         .unwrap()
         .join("Cargo.lock");
     let lock_content = std::fs::read_to_string(&lock_path).unwrap();
-    for forbidden in ["name = \"reqwest\"", "name = \"hyper\"", "name = \"ureq\""] {
+
+    // Parse Cargo.lock [[package]] blocks into name -> Vec<dep_name>
+    let mut adj: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut current_name: Option<String> = None;
+    let mut in_deps = false;
+    for raw_line in lock_content.lines() {
+        let line = raw_line.trim();
+        if line == "[[package]]" {
+            current_name = None;
+            in_deps = false;
+        } else if let Some(rest) = line.strip_prefix("name = \"") {
+            if let Some(name) = rest.strip_suffix('"') {
+                current_name = Some(name.to_string());
+                adj.entry(name.to_string()).or_default();
+            }
+        } else if line == "dependencies = [" {
+            in_deps = true;
+        } else if in_deps {
+            if line == "]" {
+                in_deps = false;
+            } else if let Some(dep_quoted) = line.strip_prefix('"') {
+                if let Some(dep_entry) = dep_quoted.split('"').next() {
+                    let dep_name = dep_entry.split_whitespace().next().unwrap_or("");
+                    if let Some(cur) = &current_name {
+                        adj.entry(cur.clone())
+                            .or_default()
+                            .push(dep_name.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    let transitive_dep_names = |root_crate: &str| -> BTreeSet<String> {
+        let mut visited = BTreeSet::new();
+        let mut queue = VecDeque::new();
+        queue.push_back(root_crate.to_string());
+        while let Some(cur) = queue.pop_front() {
+            if let Some(children) = adj.get(&cur) {
+                for c in children {
+                    if visited.insert(c.clone()) {
+                        queue.push_back(c.clone());
+                    }
+                }
+            }
+        }
+        visited
+    };
+
+    let forbidden_core = [
+        "ureq",
+        "reqwest",
+        "hyper",
+        "tokio",
+        "rustls",
+        "native-tls",
+        "openssl",
+        "openssl-sys",
+    ];
+    for core_crate in ["signcheck-xdr", "signcheck-policy", "signcheck-report"] {
+        let deps = transitive_dep_names(core_crate);
+        for f in forbidden_core {
+            assert!(
+                !deps.contains(f),
+                "core offline crate '{core_crate}' must not depend on '{f}'"
+            );
+        }
+    }
+
+    let rpc_deps = transitive_dep_names("signcheck-rpc");
+    for forbidden_rpc in ["tokio", "openssl", "openssl-sys", "native-tls"] {
         assert!(
-            !lock_content.contains(forbidden),
-            "forbidden networking crate found in Cargo.lock: {forbidden}"
+            !rpc_deps.contains(forbidden_rpc),
+            "signcheck-rpc must not depend on '{forbidden_rpc}'"
         );
     }
 }
