@@ -548,3 +548,143 @@ fn network_mismatch_transport_hardening_and_set_options_hydration() {
     assert_eq!(ctx.high_threshold, 3);
     assert_eq!(ctx.signer_count, 0);
 }
+
+#[test]
+fn spoofed_pass1_and_pass2_xdr_entries_fail_closed() {
+    let hash_bytes = [0xab; 32];
+    let net = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
+    let rep = cap85_report(0x44, "v1");
+
+    let contract = ScAddress::Account(sample_account_id(0x44));
+    let sc_tag_v1 = ScString(b"v1".to_vec().try_into().unwrap());
+    let sc_tag_spoof = ScString(b"evil".to_vec().try_into().unwrap());
+
+    let req_lk = LedgerKey::ContractData(LedgerKeyContractData {
+        contract: contract.clone(),
+        key: ScVal::ExecutableTag(sc_tag_v1.clone()),
+        durability: ContractDataDurability::Persistent,
+    });
+    let b64_req_k =
+        base64::engine::general_purpose::STANDARD.encode(req_lk.to_xdr(Limits::none()).unwrap());
+
+    // 1. Spoofed Pass 1 entry with mismatched tag -> IndeterminateInvalidValue
+    let spoof_tag_ld = LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: contract.clone(),
+        key: ScVal::ExecutableTag(sc_tag_spoof),
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::Bytes(ScBytes(hash_bytes.to_vec().try_into().unwrap())),
+    });
+    let mut m1 = HashMap::new();
+    m1.insert(
+        b64_req_k.clone(),
+        (
+            base64::engine::general_purpose::STANDARD
+                .encode(spoof_tag_ld.to_xdr(Limits::none()).unwrap()),
+            Some(9000),
+        ),
+    );
+    let c1 = RpcClient::new(RpcConfig {
+        url: spawn_mock_rpc(
+            MockBehavior {
+                entries: m1,
+                ..MockBehavior::default()
+            },
+            3,
+        ),
+        timeout_ms: 5000,
+        headers: vec![],
+        allow_insecure_http: true,
+    })
+    .unwrap();
+    assert_eq!(
+        enrich_inspection(&c1, &rep, &net)
+            .unwrap()
+            .cap85_resolutions[0]
+            .status,
+        Cap85ResolutionStatus::IndeterminateInvalidValue
+    );
+
+    // 2. Spoofed Pass 1 entry with Temporary durability -> IndeterminateInvalidValue
+    let spoof_dur_ld = LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: contract.clone(),
+        key: ScVal::ExecutableTag(sc_tag_v1.clone()),
+        durability: ContractDataDurability::Temporary,
+        val: ScVal::Bytes(ScBytes(hash_bytes.to_vec().try_into().unwrap())),
+    });
+    let mut m2 = HashMap::new();
+    m2.insert(
+        b64_req_k.clone(),
+        (
+            base64::engine::general_purpose::STANDARD
+                .encode(spoof_dur_ld.to_xdr(Limits::none()).unwrap()),
+            Some(9000),
+        ),
+    );
+    let c2 = RpcClient::new(RpcConfig {
+        url: spawn_mock_rpc(
+            MockBehavior {
+                entries: m2,
+                ..MockBehavior::default()
+            },
+            3,
+        ),
+        timeout_ms: 5000,
+        headers: vec![],
+        allow_insecure_http: true,
+    })
+    .unwrap();
+    assert_eq!(
+        enrich_inspection(&c2, &rep, &net)
+            .unwrap()
+            .cap85_resolutions[0]
+            .status,
+        Cap85ResolutionStatus::IndeterminateInvalidValue
+    );
+
+    // 3. Spoofed Pass 2 ContractCode with mismatched hash -> IndeterminateMissingCode
+    let mut m3 = make_cap85_entries(
+        0x44,
+        "v1",
+        ScVal::Bytes(ScBytes(hash_bytes.to_vec().try_into().unwrap())),
+        None,
+        Some(9000),
+    );
+    let clk = LedgerKey::ContractCode(LedgerKeyContractCode {
+        hash: Hash(hash_bytes),
+    });
+    let spoof_code = LedgerEntryData::ContractCode(ContractCodeEntry {
+        ext: ContractCodeEntryExt::V0,
+        hash: Hash([0x99; 32]),
+        code: b"\x00asm".to_vec().try_into().unwrap(),
+    });
+    m3.insert(
+        base64::engine::general_purpose::STANDARD.encode(clk.to_xdr(Limits::none()).unwrap()),
+        (
+            base64::engine::general_purpose::STANDARD
+                .encode(spoof_code.to_xdr(Limits::none()).unwrap()),
+            Some(9000),
+        ),
+    );
+    let c3 = RpcClient::new(RpcConfig {
+        url: spawn_mock_rpc(
+            MockBehavior {
+                entries: m3,
+                ..MockBehavior::default()
+            },
+            4,
+        ),
+        timeout_ms: 5000,
+        headers: vec![],
+        allow_insecure_http: true,
+    })
+    .unwrap();
+    assert_eq!(
+        enrich_inspection(&c3, &rep, &net)
+            .unwrap()
+            .cap85_resolutions[0]
+            .status,
+        Cap85ResolutionStatus::IndeterminateMissingCode
+    );
+}

@@ -935,8 +935,9 @@ pub fn evaluate(
     // SC-CAP85-001: Externally managed executable reference
     if let Some(cfg) = &rules.cap85_external_executables {
         if cfg.enabled {
-            let mut status = RuleStatus::Pass;
-            let mut effective_severity = cfg.severity;
+            let mut has_hard_fail = false;
+            let mut has_indeterminate = false;
+            let mut has_warn = false;
             let allowed_hashes: Vec<String> = cfg
                 .allowed_wasm_hashes
                 .iter()
@@ -966,8 +967,7 @@ pub fn evaluate(
                             .unwrap_or_default()
                             .to_ascii_lowercase();
                         if blocked_hashes.contains(&hash) {
-                            status = RuleStatus::Fail;
-                            effective_severity = cfg.severity;
+                            has_hard_fail = true;
                             findings.push(Finding {
                                 rule_id: "SC-CAP85-001".to_string(),
                                 severity: cfg.severity,
@@ -988,8 +988,7 @@ pub fn evaluate(
                                 .iter()
                                 .any(|o| o == &cap85.executable_owner)
                         {
-                            status = RuleStatus::Fail;
-                            effective_severity = cfg.severity;
+                            has_hard_fail = true;
                             findings.push(Finding {
                                 rule_id: "SC-CAP85-001".to_string(),
                                 severity: cfg.severity,
@@ -1005,8 +1004,7 @@ pub fn evaluate(
                                 unresolved_reason: None,
                             });
                         } else if !allowed_hashes.is_empty() && !allowed_hashes.contains(&hash) {
-                            status = RuleStatus::Fail;
-                            effective_severity = cfg.severity;
+                            has_hard_fail = true;
                             findings.push(Finding {
                                 rule_id: "SC-CAP85-001".to_string(),
                                 severity: cfg.severity,
@@ -1023,8 +1021,7 @@ pub fn evaluate(
                         } else {
                             match cfg.on_resolved {
                                 Cap85OnResolved::Block => {
-                                    status = RuleStatus::Fail;
-                                    effective_severity = cfg.severity;
+                                    has_hard_fail = true;
                                     findings.push(Finding {
                                         rule_id: "SC-CAP85-001".to_string(),
                                         severity: cfg.severity,
@@ -1043,10 +1040,7 @@ pub fn evaluate(
                                     });
                                 }
                                 Cap85OnResolved::Warn => {
-                                    if status == RuleStatus::Pass {
-                                        status = RuleStatus::Fail;
-                                        effective_severity = Severity::Warn;
-                                    }
+                                    has_warn = true;
                                     findings.push(Finding {
                                         rule_id: "SC-CAP85-001".to_string(),
                                         severity: Severity::Warn,
@@ -1070,9 +1064,7 @@ pub fn evaluate(
                         }
                     }
                     other => {
-                        if status == RuleStatus::Pass {
-                            status = RuleStatus::Indeterminate;
-                        }
+                        has_indeterminate = true;
                         let reason = match other {
                             Some(res) => format!(
                                 "CAP-85 external executable (owner={}, tag='{}') resolution indeterminate ({:?}) at ledger {}",
@@ -1097,6 +1089,19 @@ pub fn evaluate(
                     }
                 }
             }
+
+            let (status, effective_severity) = if has_hard_fail && cfg.severity == Severity::Block {
+                (RuleStatus::Fail, Severity::Block)
+            } else if has_indeterminate {
+                (RuleStatus::Indeterminate, cfg.severity)
+            } else if has_hard_fail {
+                (RuleStatus::Fail, cfg.severity)
+            } else if has_warn {
+                (RuleStatus::Fail, Severity::Warn)
+            } else {
+                (RuleStatus::Pass, cfg.severity)
+            };
+
             rule_results.push(RuleResult {
                 rule_id: "SC-CAP85-001".to_string(),
                 severity: effective_severity,

@@ -110,7 +110,8 @@ fn resolve_cap85_executables(
     }
 
     // Pass 1: query LedgerKey::ContractData with ScVal::ExecutableTag(tag)
-    let mut key_to_pair: BTreeMap<String, (String, String)> = BTreeMap::new();
+    let mut key_to_expected: BTreeMap<String, (String, String, ScAddress, ScString)> =
+        BTreeMap::new();
     let mut pass1_keys: Vec<String> = Vec::new();
     for (owner, tag) in &unique_pairs {
         let contract = strkey_to_sc_address(owner)?;
@@ -119,15 +120,15 @@ fn resolve_cap85_executables(
                 detail: format!("CAP-85 tag '{tag}' exceeds ScString XDR limit"),
             })?;
         let lk = LedgerKey::ContractData(LedgerKeyContractData {
-            contract,
-            key: ScVal::ExecutableTag(sc_tag),
+            contract: contract.clone(),
+            key: ScVal::ExecutableTag(sc_tag.clone()),
             durability: ContractDataDurability::Persistent,
         });
         let lk_bytes = lk.to_xdr(Limits::none()).map_err(|e| RpcError::Protocol {
             detail: format!("failed encoding CAP-85 LedgerKey: {e}"),
         })?;
         let b64 = base64::engine::general_purpose::STANDARD.encode(lk_bytes);
-        key_to_pair.insert(b64.clone(), (owner.clone(), tag.clone()));
+        key_to_expected.insert(b64.clone(), (owner.clone(), tag.clone(), contract, sc_tag));
         pass1_keys.push(b64);
     }
 
@@ -147,14 +148,15 @@ fn resolve_cap85_executables(
     let mut pair_outcomes: BTreeMap<(String, String), Pass1Outcome> = BTreeMap::new();
     let mut code_hashes_to_check: BTreeSet<[u8; 32]> = BTreeSet::new();
 
-    for (b64_key, pair) in &key_to_pair {
+    for (b64_key, (owner, tag, expected_contract, expected_tag)) in &key_to_expected {
+        let pair = (owner.clone(), tag.clone());
         let Some(entry) = pass1_by_key.get(b64_key) else {
-            pair_outcomes.insert(pair.clone(), Pass1Outcome::MissingEntry);
+            pair_outcomes.insert(pair, Pass1Outcome::MissingEntry);
             continue;
         };
         if let Some(live_until) = entry.live_until_ledger_seq {
             if live_until < latest_ledger {
-                pair_outcomes.insert(pair.clone(), Pass1Outcome::MissingEntry);
+                pair_outcomes.insert(pair, Pass1Outcome::MissingEntry);
                 continue;
             }
         }
@@ -166,19 +168,26 @@ fn resolve_cap85_executables(
         let Ok(LedgerEntryData::ContractData(cd)) =
             LedgerEntryData::from_xdr(&raw_data, Limits::none())
         else {
-            pair_outcomes.insert(pair.clone(), Pass1Outcome::InvalidValue);
+            pair_outcomes.insert(pair, Pass1Outcome::InvalidValue);
             continue;
         };
+        if cd.contract != *expected_contract
+            || cd.key != ScVal::ExecutableTag(expected_tag.clone())
+            || cd.durability != ContractDataDurability::Persistent
+        {
+            pair_outcomes.insert(pair, Pass1Outcome::InvalidValue);
+            continue;
+        }
         match cd.val {
             ScVal::Bytes(b) if b.len() == 32 => {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(b.as_slice());
                 let hex_hash = hex::encode(arr);
                 code_hashes_to_check.insert(arr);
-                pair_outcomes.insert(pair.clone(), Pass1Outcome::HashBytes(arr, hex_hash));
+                pair_outcomes.insert(pair, Pass1Outcome::HashBytes(arr, hex_hash));
             }
             _ => {
-                pair_outcomes.insert(pair.clone(), Pass1Outcome::InvalidValue);
+                pair_outcomes.insert(pair, Pass1Outcome::InvalidValue);
             }
         }
     }
@@ -206,7 +215,19 @@ fn resolve_cap85_executables(
                 let expired = entry
                     .live_until_ledger_seq
                     .is_some_and(|lu| lu < latest_ledger);
-                if !expired {
+                if expired {
+                    continue;
+                }
+                let Ok(raw_code) = base64::engine::general_purpose::STANDARD.decode(&entry.xdr)
+                else {
+                    continue;
+                };
+                let Ok(LedgerEntryData::ContractCode(cc)) =
+                    LedgerEntryData::from_xdr(&raw_code, Limits::none())
+                else {
+                    continue;
+                };
+                if cc.hash.0 == *hash_bytes && !cc.code.is_empty() {
                     live_code_by_hash.insert(*hash_bytes, entry.live_until_ledger_seq);
                 }
             }

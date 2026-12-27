@@ -870,3 +870,83 @@ allowed_wasm_hashes = ["{hash_other}"]
     .unwrap_err();
     assert_eq!(bad_owner.exit_code(), 3);
 }
+
+#[test]
+fn cap85_multi_ref_warn_does_not_shadow_indeterminate() {
+    use signcheck_policy::{Cap85ResolutionResult, Cap85ResolutionStatus};
+
+    let owner_strkey = Strkey::PublicKeyEd25519(stellar_strkey::ed25519::PublicKey([0x44; 32]))
+        .to_string()
+        .as_str()
+        .to_owned();
+    let hash_good = "aa".repeat(32);
+
+    let make_op = |tag: &[u8]| Operation {
+        source_account: None,
+        body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+            host_function: HostFunction::CreateContract(CreateContractArgs {
+                contract_id_preimage: ContractIdPreimage::Asset(Asset::Native),
+                executable: ContractExecutable::ExternalRef(ContractExecutableExternalRef {
+                    executable_owner: ScAddress::Account(sample_account_id(0x44)),
+                    tag: ScString(tag.to_vec().try_into().unwrap()),
+                }),
+            }),
+            auth: VecM::default(),
+        }),
+    };
+
+    let env = build_tx(
+        vec![make_op(b"v1"), make_op(b"v2")],
+        100,
+        Preconditions::None,
+        TransactionExt::V0,
+    );
+    let rep = inspect_env(&env, &NetworkContext::none());
+    assert_eq!(rep.observations.cap85_executables.len(), 2);
+
+    let pol = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.cap85_external_executables]
+severity = "block"
+on_indeterminate = "block"
+on_resolved = "warn"
+"#,
+    )
+    .unwrap();
+
+    let eval = evaluate(
+        &pol,
+        &rep,
+        EvalOptions {
+            fail_on_warn: false,
+            reference_ledger: None,
+            cap85_resolutions: vec![
+                Cap85ResolutionResult {
+                    xdr_path: rep.observations.cap85_executables[0].xdr_path.clone(),
+                    owner: owner_strkey.clone(),
+                    tag: "v1".to_string(),
+                    status: Cap85ResolutionStatus::Resolved,
+                    resolved_wasm_hash: Some(hash_good.clone()),
+                    code_exists: true,
+                    code_live_until_ledger: Some(10_000),
+                    resolved_at_ledger: 5000,
+                    external_ref_mutable: true,
+                },
+                Cap85ResolutionResult {
+                    xdr_path: rep.observations.cap85_executables[1].xdr_path.clone(),
+                    owner: owner_strkey,
+                    tag: "v2".to_string(),
+                    status: Cap85ResolutionStatus::IndeterminateMissingCode,
+                    resolved_wasm_hash: Some(hash_good),
+                    code_exists: false,
+                    code_live_until_ledger: None,
+                    resolved_at_ledger: 5000,
+                    external_ref_mutable: true,
+                },
+            ],
+        },
+    )
+    .unwrap();
+    assert_eq!(eval.verdict, Verdict::Block);
+}
