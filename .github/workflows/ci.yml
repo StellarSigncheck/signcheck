@@ -38,13 +38,16 @@ jobs:
           if sudo -n unshare -n true 2>/dev/null; then
             echo "NETWORK_ISOLATION=sudo_unshare_netns_active"
             sudo -n unshare -n -- sudo -u "$USER" env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" ./target/debug/stellar-signcheck --version
+            sudo -n unshare -n -- sudo -u "$USER" env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" ./target/debug/stellar-signcheck diff --help >/dev/null
             sudo -n unshare -n -- sudo -u "$USER" env PATH="$PATH" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" cargo test --package signcheck-cli --tests --offline --locked
           elif unshare -r -n true 2>/dev/null; then
             echo "NETWORK_ISOLATION=unshare_userns_active"
             unshare -r -n ./target/debug/stellar-signcheck --version
+            unshare -r -n ./target/debug/stellar-signcheck diff --help >/dev/null
             unshare -r -n cargo test --package signcheck-cli --tests --offline --locked
           else
             echo "NETWORK_ISOLATION=unshare_restricted_by_runner_kernel"
             ./target/debug/stellar-signcheck --version
+            ./target/debug/stellar-signcheck diff --help >/dev/null
             cargo test --package signcheck-cli --tests --offline --locked
           fi

@@ -34,3 +34,10 @@ path = "fuzz_targets/fuzz_policy_toml.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_diff_pair"
+path = "fuzz_targets/fuzz_diff_pair.rs"
+test = false
+doc = false
+bench = false
