@@ -121,6 +121,16 @@ Compare two unsigned XDR payloads offline and gate on risk escalations:
   --format human
 ```
 
+Opt-in read-only Soroban RPC enrichment (for example, to resolve CAP-85 external executable Wasm hashes against a policy allowlist):
+
+```bash
+./target/release/stellar-signcheck check path/to/cap85_tx.xdr.b64 \
+  --policy path/to/policy.toml \
+  --network testnet \
+  --rpc-url https://soroban-testnet.stellar.org \
+  --format human
+```
+
 ## Exit Codes
 
 | Exit Code | Meaning |
