@@ -485,7 +485,8 @@ severity = "info"
             &report,
             EvalOptions {
                 fail_on_warn: false,
-                reference_ledger: None
+                reference_ledger: None,
+                ..EvalOptions::default()
             }
         )
         .unwrap()
@@ -498,7 +499,8 @@ severity = "info"
             &report,
             EvalOptions {
                 fail_on_warn: true,
-                reference_ledger: None
+                reference_ledger: None,
+                ..EvalOptions::default()
             }
         )
         .unwrap()
@@ -511,7 +513,8 @@ severity = "info"
             &report,
             EvalOptions {
                 fail_on_warn: true,
-                reference_ledger: None
+                reference_ledger: None,
+                ..EvalOptions::default()
             }
         )
         .unwrap()
@@ -612,6 +615,7 @@ max_relative_ledgers = 1000
         EvalOptions {
             fail_on_warn: false,
             reference_ledger: Some(5000),
+            ..EvalOptions::default()
         },
     )
     .unwrap();
@@ -631,4 +635,238 @@ max_relative_ledgers = 1000
         .unwrap_err();
         assert_eq!(err.exit_code(), 3);
     }
+}
+
+#[test]
+fn cap85_resolution_allowlist_denylist_warn_and_validation() {
+    use signcheck_policy::{Cap85ResolutionResult, Cap85ResolutionStatus};
+
+    let owner_strkey = Strkey::PublicKeyEd25519(stellar_strkey::ed25519::PublicKey([0x44; 32]))
+        .to_string()
+        .as_str()
+        .to_owned();
+    let other_owner = Strkey::PublicKeyEd25519(stellar_strkey::ed25519::PublicKey([0x55; 32]))
+        .to_string()
+        .as_str()
+        .to_owned();
+    let hash_good = "aa".repeat(32);
+    let hash_other = "bb".repeat(32);
+
+    let env = build_tx(
+        vec![Operation {
+            source_account: None,
+            body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                host_function: HostFunction::CreateContract(CreateContractArgs {
+                    contract_id_preimage: ContractIdPreimage::Asset(Asset::Native),
+                    executable: ContractExecutable::ExternalRef(ContractExecutableExternalRef {
+                        executable_owner: ScAddress::Account(sample_account_id(0x44)),
+                        tag: ScString(b"v1".to_vec().try_into().unwrap()),
+                    }),
+                }),
+                auth: VecM::default(),
+            }),
+        }],
+        100,
+        Preconditions::None,
+        TransactionExt::V0,
+    );
+    let rep = inspect_env(&env, &NetworkContext::none());
+    let xdr_path = rep.observations.cap85_executables[0].xdr_path.clone();
+
+    let resolved = Cap85ResolutionResult {
+        xdr_path: xdr_path.clone(),
+        owner: owner_strkey.clone(),
+        tag: "v1".to_string(),
+        status: Cap85ResolutionStatus::Resolved,
+        resolved_wasm_hash: Some(hash_good.clone()),
+        code_exists: true,
+        code_live_until_ledger: Some(10_000),
+        resolved_at_ledger: 5000,
+        external_ref_mutable: true,
+    };
+
+    // 1. v0.1.0 policy without new fields still blocks even when Resolved (on_resolved defaults to block)
+    let legacy_pol = Policy::from_toml_str(
+        "schema_version = \"1\"\n[rules.cap85_external_executables]\nseverity = \"block\"\n",
+    )
+    .unwrap();
+    let ev = evaluate(
+        &legacy_pol,
+        &rep,
+        EvalOptions {
+            cap85_resolutions: vec![resolved.clone()],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ev.verdict, Verdict::Block);
+
+    // 2. on_resolved = allow passes with matching owner + hash
+    let allow_pol = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.cap85_external_executables]
+severity = "block"
+on_resolved = "allow"
+allowed_owners = ["{owner_strkey}"]
+allowed_wasm_hashes = ["{hash_good}"]
+"#
+    ))
+    .unwrap();
+    let ev_pass = evaluate(
+        &allow_pol,
+        &rep,
+        EvalOptions {
+            cap85_resolutions: vec![resolved.clone()],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ev_pass.verdict, Verdict::Pass);
+
+    // 3. Denylist ALWAYS wins over allowlist
+    let deny_wins_pol = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.cap85_external_executables]
+severity = "block"
+on_resolved = "allow"
+allowed_owners = ["{owner_strkey}"]
+allowed_wasm_hashes = ["{hash_good}"]
+blocked_wasm_hashes = ["{hash_good}"]
+"#
+    ))
+    .unwrap();
+    let ev_deny = evaluate(
+        &deny_wins_pol,
+        &rep,
+        EvalOptions {
+            cap85_resolutions: vec![resolved.clone()],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ev_deny.verdict, Verdict::Block);
+
+    // 4. Unlisted owner or unlisted hash blocks
+    let wrong_owner_pol = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.cap85_external_executables]
+severity = "block"
+on_resolved = "allow"
+allowed_owners = ["{other_owner}"]
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &wrong_owner_pol,
+            &rep,
+            EvalOptions {
+                cap85_resolutions: vec![resolved.clone()],
+                ..EvalOptions::default()
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Block
+    );
+
+    let wrong_hash_pol = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.cap85_external_executables]
+severity = "block"
+on_resolved = "allow"
+allowed_wasm_hashes = ["{hash_other}"]
+"#
+    ))
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &wrong_hash_pol,
+            &rep,
+            EvalOptions {
+                cap85_resolutions: vec![resolved.clone()],
+                ..EvalOptions::default()
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Block
+    );
+
+    // 5. on_resolved = warn -> PASS normally, BLOCK with fail_on_warn
+    let warn_pol = Policy::from_toml_str(
+        "schema_version = \"1\"\n[rules.cap85_external_executables]\nseverity = \"block\"\non_resolved = \"warn\"\n",
+    )
+    .unwrap();
+    assert_eq!(
+        evaluate(
+            &warn_pol,
+            &rep,
+            EvalOptions {
+                cap85_resolutions: vec![resolved.clone()],
+                fail_on_warn: false,
+                ..EvalOptions::default()
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Pass
+    );
+    assert_eq!(
+        evaluate(
+            &warn_pol,
+            &rep,
+            EvalOptions {
+                cap85_resolutions: vec![resolved],
+                fail_on_warn: true,
+                ..EvalOptions::default()
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Block
+    );
+
+    // 6. Indeterminate status fails closed via on_indeterminate
+    let indet = Cap85ResolutionResult {
+        xdr_path,
+        owner: owner_strkey,
+        tag: "v1".to_string(),
+        status: Cap85ResolutionStatus::IndeterminateMissingCode,
+        resolved_wasm_hash: Some(hash_good),
+        code_exists: false,
+        code_live_until_ledger: None,
+        resolved_at_ledger: 5000,
+        external_ref_mutable: true,
+    };
+    assert_eq!(
+        evaluate(
+            &allow_pol,
+            &rep,
+            EvalOptions {
+                cap85_resolutions: vec![indet],
+                ..EvalOptions::default()
+            }
+        )
+        .unwrap()
+        .verdict,
+        Verdict::Block
+    );
+
+    // 7. Invalid hex hash or invalid owner strkey rejected at load time (exit 3)
+    let bad_hex = Policy::from_toml_str(
+        "schema_version = \"1\"\n[rules.cap85_external_executables]\nallowed_wasm_hashes = [\"deadbeef\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(bad_hex.exit_code(), 3);
+
+    let bad_owner = Policy::from_toml_str(
+        "schema_version = \"1\"\n[rules.cap85_external_executables]\nallowed_owners = [\"NOT_A_STRKEY\"]\n",
+    )
+    .unwrap_err();
+    assert_eq!(bad_owner.exit_code(), 3);
 }

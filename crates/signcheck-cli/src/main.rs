@@ -358,6 +358,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 EvalOptions {
                     fail_on_warn,
                     reference_ledger,
+                    ..EvalOptions::default()
                 },
             )?;
             let exit_code = match eval.verdict {
