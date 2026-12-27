@@ -51,6 +51,7 @@ pub struct Report {
     pub rule_results: Vec<RuleResult>,
     pub unresolved_items: Vec<UnresolvedItem>,
     pub evidence_sources: Vec<EvidenceSource>,
+    pub rpc_enrichment: Option<Value>,
 }
 
 impl Report {
@@ -70,6 +71,7 @@ impl Report {
             rule_results: Vec::new(),
             unresolved_items: insp.unresolved_items,
             evidence_sources: insp.evidence_sources,
+            rpc_enrichment: None,
         }
     }
 
@@ -107,7 +109,14 @@ impl Report {
             rule_results: eval.rule_results,
             unresolved_items: eval.unresolved_items,
             evidence_sources,
+            rpc_enrichment: None,
         }
+    }
+
+    /// Attach sanitized read-only RPC enrichment metadata to this report.
+    pub fn with_rpc_enrichment(mut self, enrichment: Value) -> Self {
+        self.rpc_enrichment = Some(enrichment);
+        self
     }
 }
 
@@ -321,6 +330,49 @@ pub fn render_human(report: &Report) -> String {
         }
     }
 
+    if let Some(rpc) = &report.rpc_enrichment {
+        let _ = writeln!(out, "RPC Enrichment (Read-Only):");
+        let _ = writeln!(
+            out,
+            "  Endpoint   : {}",
+            rpc["rpc_url_sanitized"].as_str().unwrap_or("-")
+        );
+        let ledger = rpc["ledger_sequence"].as_u64().unwrap_or(0);
+        let _ = writeln!(out, "  Ledger     : {ledger}");
+        if let Some(resolutions) = rpc["cap85_resolutions"].as_array() {
+            for r in resolutions {
+                let status = r["status"].as_str().unwrap_or("UNKNOWN");
+                let owner = r["owner"].as_str().unwrap_or("-");
+                let tag = r["tag"].as_str().unwrap_or("-");
+                let hash = r["resolved_wasm_hash"].as_str().unwrap_or("none");
+                let _ = writeln!(
+                    out,
+                    "  CAP-85     : status={status} owner={owner} tag={tag} wasm_hash={hash} (mutable external ref; TOCTOU boundary at ledger {ledger})"
+                );
+            }
+        }
+        if let Some(acc) = rpc["source_account_context"].as_object() {
+            let _ = writeln!(
+                out,
+                "  Account    : {} (master={}, thresholds={}/{}/{}, signers={})",
+                acc.get("account_id").and_then(Value::as_str).unwrap_or("-"),
+                acc.get("master_weight")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                acc.get("low_threshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                acc.get("med_threshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                acc.get("high_threshold")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0),
+                acc.get("signer_count").and_then(Value::as_u64).unwrap_or(0),
+            );
+        }
+    }
+
     let _ = writeln!(
         out,
         "Note         : Soroban authorization trees record authorized intent only and are not complete execution traces."
@@ -503,22 +555,25 @@ pub fn render_sarif(report: &Report, input_uri: &str) -> Result<String, ReportEr
         })
         .collect();
 
+    let mut run_obj = json!({
+        "tool": {
+            "driver": {
+                "name": TOOL_NAME,
+                "version": report.tool_version,
+                "informationUri": TOOL_INFO_URI,
+                "rules": rules
+            }
+        },
+        "results": results
+    });
+    if let Some(rpc) = &report.rpc_enrichment {
+        run_obj["properties"] = json!({ "rpcEnrichment": rpc });
+    }
+
     let sarif = json!({
         "$schema": SARIF_SCHEMA_URL,
         "version": SARIF_VERSION,
-        "runs": [
-            {
-                "tool": {
-                    "driver": {
-                        "name": TOOL_NAME,
-                        "version": report.tool_version,
-                        "informationUri": TOOL_INFO_URI,
-                        "rules": rules
-                    }
-                },
-                "results": results
-            }
-        ]
+        "runs": [run_obj]
     });
 
     let mut s = serde_json::to_string_pretty(&sarif)?;

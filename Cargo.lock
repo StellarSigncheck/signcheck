@@ -846,6 +846,7 @@ dependencies = [
  "serde_json",
  "signcheck-policy",
  "signcheck-report",
+ "signcheck-rpc",
  "signcheck-xdr",
  "stellar-strkey",
  "stellar-xdr",
