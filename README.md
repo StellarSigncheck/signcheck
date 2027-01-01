@@ -131,6 +131,25 @@ Opt-in read-only Soroban RPC enrichment (for example, to resolve CAP-85 external
   --format human
 ```
 
+## Release Verification
+
+Verify downloaded release tarballs against `SHA256SUMS`:
+
+```bash
+grep 'x86_64-unknown-linux-gnu.tar.gz' SHA256SUMS | sha256sum -c -
+```
+
+Starting with `v0.3.0+` releases, verify SLSA build provenance attestations using GitHub CLI (`gh >= 2.97.0`):
+
+```bash
+gh attestation verify stellar-signcheck-<version>-<target>.tar.gz \
+  --repo StellarSigncheck/signcheck \
+  --signer-workflow StellarSigncheck/signcheck/.github/workflows/release.yml \
+  --deny-self-hosted-runners
+```
+
+`v0.1.0` and `v0.2.0` releases are verified via `SHA256SUMS`; SLSA build provenance attestations activate starting with `v0.3.0`.
+
 ## Exit Codes
 
 | Exit Code | Meaning |
