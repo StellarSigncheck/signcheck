@@ -10,7 +10,9 @@ use signcheck_policy::{
     evaluate, EvalError, EvalOptions, Finding, Policy, PolicyError, PolicyExplanation, Severity,
     Verdict,
 };
-use signcheck_report::{render_human, render_json, render_sarif, Report, ReportError};
+use signcheck_report::{
+    render_diff_sarif, render_human, render_json, render_sarif, Report, ReportError,
+};
 use signcheck_rpc::{
     enrich_inspection, RpcClient, RpcConfig, RpcEnrichmentReport, RpcError, DEFAULT_RPC_TIMEOUT_MS,
 };
@@ -166,8 +168,8 @@ enum Commands {
         policy: Option<PathBuf>,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
-        format: InspectOutputFormat,
+        #[arg(long, value_enum, default_value_t = CheckOutputFormat::Human)]
+        format: CheckOutputFormat,
 
         /// Write output safely to a file (refuses symlinks, atomic rename).
         #[arg(long)]
@@ -574,13 +576,14 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             }
 
             let rendered = match format {
-                InspectOutputFormat::Human => render_diff_human(&diff_report),
-                InspectOutputFormat::Json => {
+                CheckOutputFormat::Human => render_diff_human(&diff_report),
+                CheckOutputFormat::Json => {
                     let mut s =
                         serde_json::to_string_pretty(&diff_report).map_err(ReportError::from)?;
                     s.push('\n');
                     s
                 }
+                CheckOutputFormat::Sarif => render_diff_sarif(&diff_report, &right)?,
             };
             emit_output(&rendered, out.as_deref())?;
 

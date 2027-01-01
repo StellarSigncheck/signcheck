@@ -4,9 +4,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use signcheck_policy::{Finding, PolicyEvaluation, RuleResult, RuleStatus, Severity, Verdict};
 use signcheck_xdr::{
-    AuthInvocationNode, CoverageSummary, EvidenceClass, EvidenceSource, InputSummary,
-    InspectionReport, NetworkContextReport, Observations, OperationDetail, UnresolvedItem,
-    REPORT_SCHEMA_VERSION,
+    AuthInvocationNode, CoverageSummary, DiffReport, DiffRisk, EvidenceClass, EvidenceSource,
+    InputSummary, InspectionReport, NetworkContextReport, Observations, OperationDetail,
+    UnresolvedItem, REPORT_SCHEMA_VERSION,
 };
 use thiserror::Error;
 
@@ -569,6 +569,117 @@ pub fn render_sarif(report: &Report, input_uri: &str) -> Result<String, ReportEr
     if let Some(rpc) = &report.rpc_enrichment {
         run_obj["properties"] = json!({ "rpcEnrichment": rpc });
     }
+
+    let sarif = json!({
+        "$schema": SARIF_SCHEMA_URL,
+        "version": SARIF_VERSION,
+        "runs": [run_obj]
+    });
+
+    let mut s = serde_json::to_string_pretty(&sarif)?;
+    s.push('\n');
+    Ok(s)
+}
+
+const SARIF_DIFF_RULES: &[SarifRuleDef] = &[
+    SarifRuleDef {
+        id: "SC-DIFF-001",
+        name: "DiffCriticalChange",
+        short_description: "Critical structural XDR change detected between baseline and candidate",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-DIFF-002",
+        name: "DiffElevatedChange",
+        short_description: "Elevated structural XDR change detected between baseline and candidate",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-DIFF-003",
+        name: "DiffLowChange",
+        short_description: "Low-risk structural XDR change detected between baseline and candidate",
+        default_level: "warning",
+    },
+    SarifRuleDef {
+        id: "SC-DIFF-004",
+        name: "DiffInfoChange",
+        short_description: "Informational XDR change detected between baseline and candidate",
+        default_level: "note",
+    },
+];
+
+/// Render a deterministic SARIF 2.1.0 document for an offline structural diff.
+pub fn render_diff_sarif(report: &DiffReport, right_uri: &str) -> Result<String, ReportError> {
+    let artifact_uri = if right_uri == "-" || right_uri.is_empty() {
+        "stdin"
+    } else {
+        right_uri
+    };
+
+    let rules: Vec<Value> = SARIF_DIFF_RULES
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "shortDescription": { "text": r.short_description },
+                "defaultConfiguration": { "level": r.default_level }
+            })
+        })
+        .collect();
+
+    let results: Vec<Value> = report
+        .changes
+        .iter()
+        .map(|c| {
+            let (rule_id, level, risk_tier) = match c.risk {
+                DiffRisk::Critical => ("SC-DIFF-001", "error", "CRITICAL"),
+                DiffRisk::Elevated => ("SC-DIFF-002", "error", "ELEVATED"),
+                DiffRisk::Low => ("SC-DIFF-003", "warning", "LOW"),
+                DiffRisk::Info => ("SC-DIFF-004", "note", "INFO"),
+            };
+            json!({
+                "ruleId": rule_id,
+                "level": level,
+                "message": { "text": c.reason },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": artifact_uri }
+                        },
+                        "logicalLocations": [
+                            {
+                                "fullyQualifiedName": c.xdr_path,
+                                "kind": "xdr_path"
+                            }
+                        ]
+                    }
+                ],
+                "properties": {
+                    "risk_tier": risk_tier,
+                    "change_kind": c.change_kind,
+                    "diff_summary": report.summary
+                }
+            })
+        })
+        .collect();
+
+    let run_obj = json!({
+        "tool": {
+            "driver": {
+                "name": TOOL_NAME,
+                "version": report.tool_version,
+                "informationUri": TOOL_INFO_URI,
+                "rules": rules
+            }
+        },
+        "results": results,
+        "properties": {
+            "diffSummary": report.summary,
+            "leftSha256": report.left.sha256,
+            "rightSha256": report.right.sha256
+        }
+    });
 
     let sarif = json!({
         "$schema": SARIF_SCHEMA_URL,

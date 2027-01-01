@@ -312,3 +312,77 @@ severity = "block"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_diff_sarif_identical_escalation_and_determinism() {
+    let bin = env!("CARGO_BIN_EXE_stellar-signcheck");
+    let dir = std::env::temp_dir().join(format!("signcheck-diff-sarif-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let f_left = dir.join("left.xdr.b64");
+    let f_same = dir.join("same.xdr.b64");
+    let f_merge = dir.join("merge.xdr.b64");
+    fs::write(&f_left, tx_b64(10, vec![])).unwrap();
+    fs::write(&f_same, tx_b64(11, vec![])).unwrap();
+    fs::write(
+        &f_merge,
+        tx_b64(
+            10,
+            vec![Operation {
+                source_account: None,
+                body: OperationBody::AccountMerge(MuxedAccount::Ed25519(Uint256([9u8; 32]))),
+            }],
+        ),
+    )
+    .unwrap();
+
+    let out_id = Command::new(bin)
+        .args([
+            "diff",
+            f_left.to_str().unwrap(),
+            f_same.to_str().unwrap(),
+            "--ignore-sequence",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_id.status.code(), Some(0));
+    let sarif_id: serde_json::Value = serde_json::from_slice(&out_id.stdout).unwrap();
+    assert_eq!(sarif_id["version"], "2.1.0");
+    assert_eq!(sarif_id["runs"][0]["results"].as_array().unwrap().len(), 0);
+
+    let out_esc1 = Command::new(bin)
+        .args([
+            "diff",
+            f_left.to_str().unwrap(),
+            f_merge.to_str().unwrap(),
+            "--fail-on-escalation",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    let out_esc2 = Command::new(bin)
+        .args([
+            "diff",
+            f_left.to_str().unwrap(),
+            f_merge.to_str().unwrap(),
+            "--fail-on-escalation",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_esc1.status.code(), Some(2));
+    assert_eq!(out_esc1.stdout, out_esc2.stdout);
+    let sarif_esc: serde_json::Value = serde_json::from_slice(&out_esc1.stdout).unwrap();
+    assert_eq!(sarif_esc["version"], "2.1.0");
+    let results = sarif_esc["runs"][0]["results"].as_array().unwrap();
+    assert!(!results.is_empty());
+    assert!(results
+        .iter()
+        .any(|r| r["level"] == "error" && r["ruleId"] == "SC-DIFF-001"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
