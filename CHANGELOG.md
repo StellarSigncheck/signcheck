@@ -2,6 +2,28 @@
 
 All notable changes to `stellar-signcheck` are documented in this file.
 
+## [0.3.0] - 2027-01-01
+
+### Added
+
+- **Policy Diagnostics (`policy validate` and `policy explain`, PR #11, `3ade3b4`):**
+  - Added `stellar-signcheck policy validate` with strict `deny_unknown_fields`, `schema_version == "1"`, Stellar StrKey, 64-character lowercase hex Wasm hash, and allowlist/denylist conflict validation (`human` and `json`).
+  - Added `stellar-signcheck policy explain` emitting deterministic enabled/disabled rule summaries (`human` and `json`, optional symlink-safe `--out`).
+- **Diff SARIF 2.1.0 Output (`diff --format sarif`, PR #11, `3ade3b4`):**
+  - Added deterministic SARIF 2.1.0 output (`SC-DIFF-001..004`) for `stellar-signcheck diff` to integrate structural XDR escalation diffs with GitHub Code Scanning.
+- **Additive Protocol 30 Offline Policy Rules (PR #11, `3ade3b4`):**
+  - Added `[rules.soroban_resources]` (`SC-SOROBAN-RES-001..004`) for resource fee, instruction, read-only key, and read-write key ceilings.
+  - Added `[rules.soroban_state_lifecycle]` (`SC-SOROBAN-TTL-001..003`) for `RestoreFootprint` and `ExtendFootprintTtl`, evaluating `ExtendFootprintTtlOp.extend_to` directly offline as a relative ledger count.
+  - Added `[rules.classic_issuer_controls]` (`SC-CLASSIC-ISSUER-001..004`) for Classic `Clawback`, `ClawbackClaimableBalance`, `SetTrustLineFlags`, and `SetOptions` `AUTH_REVOCABLE` / `AUTH_CLAWBACK_ENABLED` flag controls.
+- **Opt-In RPC Contract-Instance Wasm Hash Resolution (PR #12, `af31c06`):**
+  - Extended isolated `crates/signcheck-rpc` to resolve invoked `C...` contract instances (`LedgerKey::ContractData` with `ScVal::LedgerKeyContractInstance`, `Persistent`) via read-only `getLedgerEntries` with XDR identity verification and explicit TOCTOU disclosure (`instance_mutable_toctou: true`), classifying Wasm contracts and Stellar Asset Contracts.
+  - Added `[rules.soroban_contract_wasm]` (`SC-SOROBAN-WASM-001..004`) with `severity`-derived default `on_indeterminate` behavior, SARIF 2.1.0 registration (30 rules total), and hermetic loopback mock RPC tests.
+- **Release Infrastructure & Supply-Chain Hardening (PR #10, `e248717`):**
+  - Consolidated macOS release builds onto a single `macos-latest` runner building native `aarch64-apple-darwin` and cross-compiled `x86_64-apple-darwin` binaries with `lipo -archs` verification.
+  - Added SHA-pinned `actions/attest` (`v4.2.2`, `node24`) SLSA build provenance attestations for release tarballs, `SHA256SUMS`, and CycloneDX 1.5 SBOM.
+- **Compatibility & Isolation:**
+  - Zero breaking changes for `v0.1.0` and `v0.2.0` TOML v1 policies; core crates (`signcheck-xdr`, `signcheck-policy`, `signcheck-report`) remain 100% offline with zero HTTP/TLS/async dependencies.
+
 ## [0.2.0] - 2026-12-27
 
 ### Added
@@ -23,5 +45,6 @@ All notable changes to `stellar-signcheck` are documented in this file.
 - Initial offline-first, read-only pre-signing XDR verifier and TOML v1 policy engine for Stellar Classic and Soroban (Protocol 30, `stellar-xdr = "=30.0.0"`, `stellar-strkey = "=1.0.1"`).
 - Bounded XDR ingestion, canonical IR extraction (Classic ops, FeeBump, recursive Soroban auth trees, footprints, CAP-84 `W...` muxed contracts, CAP-85 `ExternalRef` detection), 15 core policy rules, deterministic JSON v1 / human / SARIF 2.1.0 reporting, and 3 `cargo-fuzz` targets.
 
+[0.3.0]: https://github.com/StellarSigncheck/signcheck/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/StellarSigncheck/signcheck/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/StellarSigncheck/signcheck/releases/tag/v0.1.0
