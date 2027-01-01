@@ -1111,6 +1111,322 @@ pub fn evaluate(
         }
     }
 
+    // SC-SOROBAN-RES-001..004: Soroban transaction resource ceilings
+    if let Some(cfg) = &rules.soroban_resources {
+        if cfg.enabled {
+            let mut failed_fee = false;
+            let mut failed_instr = false;
+            let mut failed_ro = false;
+            let mut failed_rw = false;
+            if let Some(tx) = &report.observations.transaction {
+                if let Some(soroban) = &tx.soroban {
+                    if let Some(max_fee) = cfg.max_resource_fee_stroops {
+                        if soroban.resource_fee_stroops > max_fee {
+                            failed_fee = true;
+                            findings.push(Finding {
+                                rule_id: "SC-SOROBAN-RES-001".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "Soroban resource fee {} exceeds maximum {}",
+                                    soroban.resource_fee_stroops, max_fee
+                                ),
+                                xdr_path: "tx.ext.soroban_data.resource_fee".to_string(),
+                                actual_value: Some(soroban.resource_fee_stroops.to_string()),
+                                expected_value: Some(format!("<= {max_fee}")),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                    }
+                    if let Some(max_instr) = cfg.max_instructions {
+                        if soroban.instructions > max_instr {
+                            failed_instr = true;
+                            findings.push(Finding {
+                                rule_id: "SC-SOROBAN-RES-002".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "Soroban instructions {} exceed maximum {}",
+                                    soroban.instructions, max_instr
+                                ),
+                                xdr_path: "tx.ext.soroban_data.resources.instructions".to_string(),
+                                actual_value: Some(soroban.instructions.to_string()),
+                                expected_value: Some(format!("<= {max_instr}")),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                    }
+                    if let Some(max_ro) = cfg.max_read_only_keys {
+                        if soroban.footprint.read_only.len() > max_ro {
+                            failed_ro = true;
+                            findings.push(Finding {
+                                rule_id: "SC-SOROBAN-RES-003".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "Soroban read-only footprint keys ({}) exceed maximum {}",
+                                    soroban.footprint.read_only.len(),
+                                    max_ro
+                                ),
+                                xdr_path: "tx.soroban.footprint.read_only".to_string(),
+                                actual_value: Some(soroban.footprint.read_only.len().to_string()),
+                                expected_value: Some(format!("<= {max_ro}")),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                    }
+                    if let Some(max_rw) = cfg.max_read_write_keys {
+                        if soroban.footprint.read_write.len() > max_rw {
+                            failed_rw = true;
+                            findings.push(Finding {
+                                rule_id: "SC-SOROBAN-RES-004".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "Soroban read-write footprint keys ({}) exceed maximum {}",
+                                    soroban.footprint.read_write.len(),
+                                    max_rw
+                                ),
+                                xdr_path: "tx.soroban.footprint.read_write".to_string(),
+                                actual_value: Some(soroban.footprint.read_write.len().to_string()),
+                                expected_value: Some(format!("<= {max_rw}")),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                    }
+                }
+            }
+            let indet = cfg.on_indeterminate.unwrap_or(IndeterminateAction::Block);
+            for (rule_id, failed) in [
+                ("SC-SOROBAN-RES-001", failed_fee),
+                ("SC-SOROBAN-RES-002", failed_instr),
+                ("SC-SOROBAN-RES-003", failed_ro),
+                ("SC-SOROBAN-RES-004", failed_rw),
+            ] {
+                rule_results.push(RuleResult {
+                    rule_id: rule_id.to_string(),
+                    severity: cfg.severity,
+                    status: if failed {
+                        RuleStatus::Fail
+                    } else {
+                        RuleStatus::Pass
+                    },
+                    on_indeterminate: indet,
+                });
+            }
+        }
+    }
+
+    // SC-SOROBAN-TTL-001..003: Soroban state lifecycle
+    if let Some(cfg) = &rules.soroban_state_lifecycle {
+        if cfg.enabled {
+            let mut failed_restore = false;
+            let mut failed_extend = false;
+            let mut ttl_status = RuleStatus::Pass;
+            if let Some(tx) = &report.observations.transaction {
+                for op in &tx.operations {
+                    match &op.detail {
+                        OperationDetail::RestoreFootprint {} => {
+                            if !cfg.allow_restore_footprint {
+                                failed_restore = true;
+                                findings.push(Finding {
+                                    rule_id: "SC-SOROBAN-TTL-001".to_string(),
+                                    severity: cfg.severity,
+                                    status: RuleStatus::Fail,
+                                    message: "RestoreFootprint operation is disallowed by policy"
+                                        .to_string(),
+                                    xdr_path: op.xdr_path.clone(),
+                                    actual_value: Some("restore_footprint".to_string()),
+                                    expected_value: Some("no restore_footprint".to_string()),
+                                    evidence_class: EvidenceClass::DecodedXdr,
+                                    unresolved_reason: None,
+                                });
+                            }
+                        }
+                        OperationDetail::ExtendFootprintTtl { extend_to } => {
+                            if !cfg.allow_extend_ttl {
+                                failed_extend = true;
+                                findings.push(Finding {
+                                    rule_id: "SC-SOROBAN-TTL-002".to_string(),
+                                    severity: cfg.severity,
+                                    status: RuleStatus::Fail,
+                                    message: "ExtendFootprintTtl operation is disallowed by policy"
+                                        .to_string(),
+                                    xdr_path: op.xdr_path.clone(),
+                                    actual_value: Some(extend_to.to_string()),
+                                    expected_value: Some("no extend_footprint_ttl".to_string()),
+                                    evidence_class: EvidenceClass::DecodedXdr,
+                                    unresolved_reason: None,
+                                });
+                            }
+                            if let Some(max_ahead) = cfg.max_extend_to_ledgers_ahead {
+                                if *extend_to > max_ahead {
+                                    ttl_status = RuleStatus::Fail;
+                                    findings.push(Finding {
+                                        rule_id: "SC-SOROBAN-TTL-003".to_string(),
+                                        severity: cfg.severity,
+                                        status: RuleStatus::Fail,
+                                        message: format!(
+                                            "ExtendFootprintTtl extend_to ({extend_to}) exceeds policy maximum {max_ahead} ledgers"
+                                        ),
+                                        xdr_path: format!("{}.extend_to", op.xdr_path),
+                                        actual_value: Some(extend_to.to_string()),
+                                        expected_value: Some(format!("<= {max_ahead}")),
+                                        evidence_class: EvidenceClass::DecodedXdr,
+                                        unresolved_reason: None,
+                                    });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let indet = cfg.effective_indeterminate_action();
+            rule_results.push(RuleResult {
+                rule_id: "SC-SOROBAN-TTL-001".to_string(),
+                severity: cfg.severity,
+                status: if failed_restore {
+                    RuleStatus::Fail
+                } else {
+                    RuleStatus::Pass
+                },
+                on_indeterminate: indet,
+            });
+            rule_results.push(RuleResult {
+                rule_id: "SC-SOROBAN-TTL-002".to_string(),
+                severity: cfg.severity,
+                status: if failed_extend {
+                    RuleStatus::Fail
+                } else {
+                    RuleStatus::Pass
+                },
+                on_indeterminate: indet,
+            });
+            rule_results.push(RuleResult {
+                rule_id: "SC-SOROBAN-TTL-003".to_string(),
+                severity: cfg.severity,
+                status: ttl_status,
+                on_indeterminate: indet,
+            });
+        }
+    }
+
+    // SC-CLASSIC-ISSUER-001..004: Classic issuer controls
+    if let Some(cfg) = &rules.classic_issuer_controls {
+        if cfg.enabled {
+            let mut f_clawback = false;
+            let mut f_clawback_cb = false;
+            let mut f_set_tl = false;
+            let mut f_set_flags = false;
+            if let Some(tx) = &report.observations.transaction {
+                for op in &tx.operations {
+                    match &op.detail {
+                        OperationDetail::Clawback { asset, from, .. } if !cfg.allow_clawback => {
+                            f_clawback = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CLASSIC-ISSUER-001".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "Classic Clawback operation (asset={asset}, from={from}) is disallowed by policy"
+                                ),
+                                xdr_path: op.xdr_path.clone(),
+                                actual_value: Some(asset.clone()),
+                                expected_value: Some("no clawback".to_string()),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                        OperationDetail::ClawbackClaimableBalance { balance_id }
+                            if !cfg.allow_clawback_claimable_balance =>
+                        {
+                            f_clawback_cb = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CLASSIC-ISSUER-002".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "ClawbackClaimableBalance ({balance_id}) is disallowed by policy"
+                                ),
+                                xdr_path: op.xdr_path.clone(),
+                                actual_value: Some(balance_id.clone()),
+                                expected_value: Some("no clawback_claimable_balance".to_string()),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                        OperationDetail::SetTrustLineFlags {
+                            trustor,
+                            asset,
+                            set_flags,
+                            clear_flags,
+                        } if !cfg.allow_set_trust_line_flags => {
+                            f_set_tl = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CLASSIC-ISSUER-003".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "SetTrustLineFlags (trustor={trustor}, asset={asset}, set={set_flags:#x}, clear={clear_flags:#x}) is disallowed by policy"
+                                ),
+                                xdr_path: op.xdr_path.clone(),
+                                actual_value: Some(format!("{set_flags:#x}/{clear_flags:#x}")),
+                                expected_value: Some("no set_trust_line_flags".to_string()),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                        OperationDetail::SetOptions {
+                            set_flags: Some(flags),
+                            ..
+                        } if cfg.forbid_enabling_revocable_or_clawback_flags
+                            && (*flags & (0x2 | 0x8)) != 0 =>
+                        {
+                            f_set_flags = true;
+                            findings.push(Finding {
+                                rule_id: "SC-CLASSIC-ISSUER-004".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Fail,
+                                message: format!(
+                                    "SetOptions enables AUTH_REVOCABLE (0x2) or AUTH_CLAWBACK_ENABLED (0x8) flag (set_flags={flags:#x})"
+                                ),
+                                xdr_path: format!("{}.set_flags", op.xdr_path),
+                                actual_value: Some(format!("{flags:#x}")),
+                                expected_value: Some("no 0x2 or 0x8 bits in set_flags".to_string()),
+                                evidence_class: EvidenceClass::DecodedXdr,
+                                unresolved_reason: None,
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let indet = cfg.on_indeterminate.unwrap_or(IndeterminateAction::Block);
+            for (rule_id, failed) in [
+                ("SC-CLASSIC-ISSUER-001", f_clawback),
+                ("SC-CLASSIC-ISSUER-002", f_clawback_cb),
+                ("SC-CLASSIC-ISSUER-003", f_set_tl),
+                ("SC-CLASSIC-ISSUER-004", f_set_flags),
+            ] {
+                rule_results.push(RuleResult {
+                    rule_id: rule_id.to_string(),
+                    severity: cfg.severity,
+                    status: if failed {
+                        RuleStatus::Fail
+                    } else {
+                        RuleStatus::Pass
+                    },
+                    on_indeterminate: indet,
+                });
+            }
+        }
+    }
+
     // Deterministic sorting: (rule_id, xdr_path, severity)
     findings.sort_by(|a, b| {
         a.rule_id

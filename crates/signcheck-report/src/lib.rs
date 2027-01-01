@@ -4,9 +4,9 @@ use serde::Serialize;
 use serde_json::{json, Value};
 use signcheck_policy::{Finding, PolicyEvaluation, RuleResult, RuleStatus, Severity, Verdict};
 use signcheck_xdr::{
-    AuthInvocationNode, CoverageSummary, EvidenceClass, EvidenceSource, InputSummary,
-    InspectionReport, NetworkContextReport, Observations, OperationDetail, UnresolvedItem,
-    REPORT_SCHEMA_VERSION,
+    AuthInvocationNode, CoverageSummary, DiffReport, DiffRisk, EvidenceClass, EvidenceSource,
+    InputSummary, InspectionReport, NetworkContextReport, Observations, OperationDetail,
+    UnresolvedItem, REPORT_SCHEMA_VERSION,
 };
 use thiserror::Error;
 
@@ -495,6 +495,73 @@ const SARIF_RULES: &[SarifRuleDef] = &[
         short_description: "Declared network_id does not match policy expected_network_id",
         default_level: "error",
     },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-001",
+        name: "SorobanResourceFeeLimit",
+        short_description: "Soroban resource fee exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-002",
+        name: "SorobanInstructionsLimit",
+        short_description: "Soroban CPU instructions exceed policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-003",
+        name: "SorobanReadOnlyFootprintLimit",
+        short_description: "Soroban read-only footprint key count exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-004",
+        name: "SorobanReadWriteFootprintLimit",
+        short_description: "Soroban read-write footprint key count exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-TTL-001",
+        name: "SorobanRestoreFootprint",
+        short_description: "Soroban RestoreFootprint operation disallowed by policy",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-TTL-002",
+        name: "SorobanExtendFootprintTtl",
+        short_description: "Soroban ExtendFootprintTtl operation disallowed by policy",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-TTL-003",
+        name: "SorobanExtendFootprintTtlBound",
+        short_description: "Soroban ExtendFootprintTtl extend_to exceeds policy maximum ledgers",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-001",
+        name: "ClassicIssuerClawback",
+        short_description: "Classic Clawback operation disallowed by issuer controls",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-002",
+        name: "ClassicIssuerClawbackClaimableBalance",
+        short_description:
+            "Classic ClawbackClaimableBalance operation disallowed by issuer controls",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-003",
+        name: "ClassicIssuerSetTrustLineFlags",
+        short_description: "Classic SetTrustLineFlags operation disallowed by issuer controls",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-004",
+        name: "ClassicIssuerAccountFlags",
+        short_description: "SetOptions enables AUTH_REVOCABLE or AUTH_CLAWBACK_ENABLED flag",
+        default_level: "error",
+    },
 ];
 
 /// Render a deterministic SARIF 2.1.0 document with a trailing newline.
@@ -569,6 +636,117 @@ pub fn render_sarif(report: &Report, input_uri: &str) -> Result<String, ReportEr
     if let Some(rpc) = &report.rpc_enrichment {
         run_obj["properties"] = json!({ "rpcEnrichment": rpc });
     }
+
+    let sarif = json!({
+        "$schema": SARIF_SCHEMA_URL,
+        "version": SARIF_VERSION,
+        "runs": [run_obj]
+    });
+
+    let mut s = serde_json::to_string_pretty(&sarif)?;
+    s.push('\n');
+    Ok(s)
+}
+
+const SARIF_DIFF_RULES: &[SarifRuleDef] = &[
+    SarifRuleDef {
+        id: "SC-DIFF-001",
+        name: "DiffCriticalChange",
+        short_description: "Critical structural XDR change detected between baseline and candidate",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-DIFF-002",
+        name: "DiffElevatedChange",
+        short_description: "Elevated structural XDR change detected between baseline and candidate",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-DIFF-003",
+        name: "DiffLowChange",
+        short_description: "Low-risk structural XDR change detected between baseline and candidate",
+        default_level: "warning",
+    },
+    SarifRuleDef {
+        id: "SC-DIFF-004",
+        name: "DiffInfoChange",
+        short_description: "Informational XDR change detected between baseline and candidate",
+        default_level: "note",
+    },
+];
+
+/// Render a deterministic SARIF 2.1.0 document for an offline structural diff.
+pub fn render_diff_sarif(report: &DiffReport, right_uri: &str) -> Result<String, ReportError> {
+    let artifact_uri = if right_uri == "-" || right_uri.is_empty() {
+        "stdin"
+    } else {
+        right_uri
+    };
+
+    let rules: Vec<Value> = SARIF_DIFF_RULES
+        .iter()
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "name": r.name,
+                "shortDescription": { "text": r.short_description },
+                "defaultConfiguration": { "level": r.default_level }
+            })
+        })
+        .collect();
+
+    let results: Vec<Value> = report
+        .changes
+        .iter()
+        .map(|c| {
+            let (rule_id, level, risk_tier) = match c.risk {
+                DiffRisk::Critical => ("SC-DIFF-001", "error", "CRITICAL"),
+                DiffRisk::Elevated => ("SC-DIFF-002", "error", "ELEVATED"),
+                DiffRisk::Low => ("SC-DIFF-003", "warning", "LOW"),
+                DiffRisk::Info => ("SC-DIFF-004", "note", "INFO"),
+            };
+            json!({
+                "ruleId": rule_id,
+                "level": level,
+                "message": { "text": c.reason },
+                "locations": [
+                    {
+                        "physicalLocation": {
+                            "artifactLocation": { "uri": artifact_uri }
+                        },
+                        "logicalLocations": [
+                            {
+                                "fullyQualifiedName": c.xdr_path,
+                                "kind": "xdr_path"
+                            }
+                        ]
+                    }
+                ],
+                "properties": {
+                    "risk_tier": risk_tier,
+                    "change_kind": c.change_kind,
+                    "diff_summary": report.summary
+                }
+            })
+        })
+        .collect();
+
+    let run_obj = json!({
+        "tool": {
+            "driver": {
+                "name": TOOL_NAME,
+                "version": report.tool_version,
+                "informationUri": TOOL_INFO_URI,
+                "rules": rules
+            }
+        },
+        "results": results,
+        "properties": {
+            "diffSummary": report.summary,
+            "leftSha256": report.left.sha256,
+            "rightSha256": report.right.sha256
+        }
+    });
 
     let sarif = json!({
         "$schema": SARIF_SCHEMA_URL,

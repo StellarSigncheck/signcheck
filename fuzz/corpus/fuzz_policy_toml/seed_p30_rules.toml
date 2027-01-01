@@ -1,0 +1,22 @@
+schema_version = "1"
+name = "p30-seed"
+
+[rules.soroban_resources]
+severity = "block"
+max_resource_fee_stroops = 1000000
+max_instructions = 50000000
+max_read_only_keys = 16
+max_read_write_keys = 8
+
+[rules.soroban_state_lifecycle]
+severity = "block"
+allow_restore_footprint = false
+allow_extend_ttl = true
+max_extend_to_ledgers_ahead = 10000
+
+[rules.classic_issuer_controls]
+severity = "block"
+allow_clawback = false
+allow_clawback_claimable_balance = false
+allow_set_trust_line_flags = false
+forbid_enabling_revocable_or_clawback_flags = true

@@ -7,9 +7,12 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::json;
 use signcheck_policy::{
-    evaluate, EvalError, EvalOptions, Finding, Policy, PolicyError, Severity, Verdict,
+    evaluate, EvalError, EvalOptions, Finding, Policy, PolicyError, PolicyExplanation, Severity,
+    Verdict,
 };
-use signcheck_report::{render_human, render_json, render_sarif, Report, ReportError};
+use signcheck_report::{
+    render_diff_sarif, render_human, render_json, render_sarif, Report, ReportError,
+};
 use signcheck_rpc::{
     enrich_inspection, RpcClient, RpcConfig, RpcEnrichmentReport, RpcError, DEFAULT_RPC_TIMEOUT_MS,
 };
@@ -165,8 +168,8 @@ enum Commands {
         policy: Option<PathBuf>,
 
         /// Output format.
-        #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
-        format: InspectOutputFormat,
+        #[arg(long, value_enum, default_value_t = CheckOutputFormat::Human)]
+        format: CheckOutputFormat,
 
         /// Write output safely to a file (refuses symlinks, atomic rename).
         #[arg(long)]
@@ -200,12 +203,34 @@ enum Commands {
 enum PolicyCommands {
     /// Validate a TOML v1 policy file strictly.
     Validate {
-        /// Path to TOML v1 policy file.
-        file: PathBuf,
+        /// Path to TOML v1 policy file (positional).
+        file: Option<PathBuf>,
+
+        /// Path to TOML v1 policy file (flag alternative).
+        #[arg(long)]
+        policy: Option<PathBuf>,
 
         /// Output format.
         #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
         format: InspectOutputFormat,
+    },
+
+    /// Explain enabled and disabled rules in a TOML v1 policy file.
+    Explain {
+        /// Path to TOML v1 policy file (positional).
+        file: Option<PathBuf>,
+
+        /// Path to TOML v1 policy file (flag alternative).
+        #[arg(long)]
+        policy: Option<PathBuf>,
+
+        /// Output format.
+        #[arg(long, value_enum, default_value_t = InspectOutputFormat::Human)]
+        format: InspectOutputFormat,
+
+        /// Write output safely to a file (refuses symlinks, atomic rename).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -551,13 +576,14 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             }
 
             let rendered = match format {
-                InspectOutputFormat::Human => render_diff_human(&diff_report),
-                InspectOutputFormat::Json => {
+                CheckOutputFormat::Human => render_diff_human(&diff_report),
+                CheckOutputFormat::Json => {
                     let mut s =
                         serde_json::to_string_pretty(&diff_report).map_err(ReportError::from)?;
                     s.push('\n');
                     s
                 }
+                CheckOutputFormat::Sarif => render_diff_sarif(&diff_report, &right)?,
             };
             emit_output(&rendered, out.as_deref())?;
 
@@ -573,17 +599,22 @@ fn run(cli: Cli) -> Result<u8, CliError> {
             Ok(if triggered { 2 } else { 0 })
         }
         Commands::Policy { command } => match command {
-            PolicyCommands::Validate { file, format } => {
-                let policy = Policy::from_file(&file)?;
-                let rule_count = count_configured_rules(&policy);
+            PolicyCommands::Validate {
+                file,
+                policy,
+                format,
+            } => {
+                let path = resolve_policy_arg(file, policy)?;
+                let loaded = Policy::from_file(&path)?;
+                let rule_count = count_configured_rules(&loaded);
                 match format {
                     InspectOutputFormat::Json => {
                         let obj = json!({
                             "valid": true,
-                            "schema_version": policy.schema_version,
-                            "policy_sha256": policy.policy_sha256,
-                            "expected_network": policy.expected_network_alias.map(|a| a.as_str()),
-                            "expected_network_id": policy.expected_network_id,
+                            "schema_version": loaded.schema_version,
+                            "policy_sha256": loaded.policy_sha256,
+                            "expected_network": loaded.expected_network_alias.map(|a| a.as_str()),
+                            "expected_network_id": loaded.expected_network_id,
                             "configured_rule_count": rule_count,
                         });
                         println!(
@@ -593,15 +624,36 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     }
                     InspectOutputFormat::Human => {
                         println!("Policy valid : true");
-                        println!("Schema       : {}", policy.schema_version);
-                        println!("SHA-256      : {}", policy.policy_sha256);
+                        println!("Schema       : {}", loaded.schema_version);
+                        println!("SHA-256      : {}", loaded.policy_sha256);
                         println!(
                             "Network pin  : {}",
-                            policy.expected_network_id.as_deref().unwrap_or("none")
+                            loaded.expected_network_id.as_deref().unwrap_or("none")
                         );
                         println!("Rules        : {rule_count} configured");
                     }
                 }
+                Ok(0)
+            }
+            PolicyCommands::Explain {
+                file,
+                policy,
+                format,
+                out,
+            } => {
+                let path = resolve_policy_arg(file, policy)?;
+                let loaded = Policy::from_file(&path)?;
+                let explanation = loaded.explain();
+                let rendered = match format {
+                    InspectOutputFormat::Json => {
+                        let mut s = serde_json::to_string_pretty(&explanation)
+                            .map_err(ReportError::from)?;
+                        s.push('\n');
+                        s
+                    }
+                    InspectOutputFormat::Human => render_policy_explain_human(&explanation),
+                };
+                emit_output(&rendered, out.as_deref())?;
                 Ok(0)
             }
         },
@@ -850,6 +902,53 @@ fn render_diff_human(report: &DiffReport) -> String {
     out
 }
 
+fn resolve_policy_arg(file: Option<PathBuf>, policy: Option<PathBuf>) -> Result<PathBuf, CliError> {
+    match (file, policy) {
+        (Some(p), None) | (None, Some(p)) => Ok(p),
+        (Some(_), Some(_)) => Err(CliError::Policy(PolicyError::InvalidValue {
+            field: "policy".to_string(),
+            detail: "supply either positional <file> or --policy <path>, not both".to_string(),
+        })),
+        (None, None) => Err(CliError::Policy(PolicyError::InvalidValue {
+            field: "policy".to_string(),
+            detail: "missing policy file path (provide <file> or --policy <path>)".to_string(),
+        })),
+    }
+}
+
+fn render_policy_explain_human(exp: &PolicyExplanation) -> String {
+    let mut out = String::new();
+    out.push_str("StellarSigncheck Policy Explanation\n");
+    out.push_str(&format!(
+        "Name         : {}\n",
+        exp.name.as_deref().unwrap_or("unnamed")
+    ));
+    out.push_str(&format!("Schema       : {}\n", exp.schema_version));
+    out.push_str(&format!("SHA-256      : {}\n", exp.policy_sha256));
+    out.push_str(&format!(
+        "Network pin  : {}\n",
+        exp.expected_network_id.as_deref().unwrap_or("none")
+    ));
+    out.push_str(&format!(
+        "Enabled      : {} rules\n",
+        exp.enabled_rules.len()
+    ));
+    for rule in &exp.enabled_rules {
+        out.push_str(&format!(
+            "  - {} [{:?}] {}\n",
+            rule.rule_key, rule.severity, rule.summary
+        ));
+    }
+    out.push_str(&format!(
+        "Disabled     : {} rules\n",
+        exp.disabled_rules.len()
+    ));
+    if !exp.disabled_rules.is_empty() {
+        out.push_str(&format!("  {}\n", exp.disabled_rules.join(", ")));
+    }
+    out
+}
+
 fn count_configured_rules(policy: &Policy) -> usize {
     let r = &policy.rules;
     let mut n = usize::from(policy.expected_network_id.is_some());
@@ -867,5 +966,8 @@ fn count_configured_rules(policy: &Policy) -> usize {
     n += usize::from(r.soroban_footprint_writes.is_some());
     n += usize::from(r.cap84_muxed_contracts.is_some());
     n += usize::from(r.cap85_external_executables.is_some());
+    n += usize::from(r.soroban_resources.is_some());
+    n += usize::from(r.soroban_state_lifecycle.is_some());
+    n += usize::from(r.classic_issuer_controls.is_some());
     n
 }

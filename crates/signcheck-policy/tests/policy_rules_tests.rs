@@ -950,3 +950,301 @@ on_resolved = "warn"
     .unwrap();
     assert_eq!(eval.verdict, Verdict::Block);
 }
+
+#[test]
+fn protocol30_soroban_resources_state_lifecycle_and_classic_issuer_controls() {
+    use stellar_xdr::{
+        AccountId, AlphaNum4, Asset, AssetCode4, ClaimableBalanceId, ClawbackClaimableBalanceOp,
+        ClawbackOp, ExtendFootprintTtlOp, ExtensionPoint, Hash, LedgerFootprint, LedgerKey,
+        LedgerKeyContractCode, Memo, Preconditions, PublicKey, RestoreFootprintOp, SequenceNumber,
+        SetOptionsOp, SetTrustLineFlagsOp, SorobanResources, SorobanTransactionData,
+        SorobanTransactionDataExt, Transaction, TransactionExt, TransactionV1Envelope,
+    };
+
+    let make_env = |ops: Vec<Operation>, ext: TransactionExt| {
+        TransactionEnvelope::Tx(TransactionV1Envelope {
+            tx: Transaction {
+                source_account: MuxedAccount::Ed25519(Uint256([1u8; 32])),
+                fee: 1000,
+                seq_num: SequenceNumber(10),
+                cond: Preconditions::None,
+                memo: Memo::None,
+                operations: ops.try_into().unwrap(),
+                ext,
+            },
+            signatures: vec![].try_into().unwrap(),
+        })
+    };
+    let net = NetworkContext::none();
+
+    // 1. Soroban resources rule (SC-SOROBAN-RES-001..004)
+    let res_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.soroban_resources]
+severity = "block"
+max_resource_fee_stroops = 1000
+max_instructions = 50000
+max_read_only_keys = 1
+max_read_write_keys = 1
+"#,
+    )
+    .unwrap();
+
+    let tx_over = make_env(
+        vec![],
+        TransactionExt::V1(SorobanTransactionData {
+            ext: SorobanTransactionDataExt::V0,
+            resources: SorobanResources {
+                footprint: LedgerFootprint {
+                    read_only: vec![
+                        LedgerKey::ContractCode(LedgerKeyContractCode {
+                            hash: Hash([1u8; 32]),
+                        }),
+                        LedgerKey::ContractCode(LedgerKeyContractCode {
+                            hash: Hash([2u8; 32]),
+                        }),
+                    ]
+                    .try_into()
+                    .unwrap(),
+                    read_write: vec![
+                        LedgerKey::ContractCode(LedgerKeyContractCode {
+                            hash: Hash([3u8; 32]),
+                        }),
+                        LedgerKey::ContractCode(LedgerKeyContractCode {
+                            hash: Hash([4u8; 32]),
+                        }),
+                    ]
+                    .try_into()
+                    .unwrap(),
+                },
+                instructions: 90_000,
+                disk_read_bytes: 100,
+                write_bytes: 100,
+            },
+            resource_fee: 5_000,
+        }),
+    );
+    let insp_over = inspect_env(&tx_over, &net);
+    let eval_over = evaluate(&res_policy, &insp_over, EvalOptions::default()).unwrap();
+    assert_eq!(eval_over.verdict, Verdict::Block);
+    for id in [
+        "SC-SOROBAN-RES-001",
+        "SC-SOROBAN-RES-002",
+        "SC-SOROBAN-RES-003",
+        "SC-SOROBAN-RES-004",
+    ] {
+        assert!(
+            eval_over.findings.iter().any(|f| f.rule_id == id),
+            "expected {id}"
+        );
+    }
+
+    // 2. Soroban state lifecycle (SC-SOROBAN-TTL-001..003): extend_to is a relative ledger count
+    let ttl_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.soroban_state_lifecycle]
+severity = "block"
+allow_restore_footprint = false
+allow_extend_ttl = true
+max_extend_to_ledgers_ahead = 10000
+"#,
+    )
+    .unwrap();
+
+    // 2a. Within bound offline (extend_to = 5000 <= 10000, reference_ledger: None) -> PASS
+    let tx_ttl_ok = make_env(
+        vec![Operation {
+            source_account: None,
+            body: OperationBody::ExtendFootprintTtl(ExtendFootprintTtlOp {
+                ext: ExtensionPoint::V0,
+                extend_to: 5_000,
+            }),
+        }],
+        TransactionExt::V0,
+    );
+    let eval_ttl_ok = evaluate(
+        &ttl_policy,
+        &inspect_env(&tx_ttl_ok, &net),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(eval_ttl_ok.verdict, Verdict::Pass);
+
+    // 2b. Over bound (extend_to = 20000 > 10000) -> BLOCK even when reference_ledger = 55_000_000
+    let tx_ttl = make_env(
+        vec![
+            Operation {
+                source_account: None,
+                body: OperationBody::RestoreFootprint(RestoreFootprintOp {
+                    ext: ExtensionPoint::V0,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::ExtendFootprintTtl(ExtendFootprintTtlOp {
+                    ext: ExtensionPoint::V0,
+                    extend_to: 20_000,
+                }),
+            },
+        ],
+        TransactionExt::V0,
+    );
+    let insp_ttl = inspect_env(&tx_ttl, &net);
+    let eval_ttl_mainnet_ref = evaluate(
+        &ttl_policy,
+        &insp_ttl,
+        EvalOptions {
+            reference_ledger: Some(55_000_000),
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_ttl_mainnet_ref.verdict, Verdict::Block);
+    assert!(eval_ttl_mainnet_ref
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-SOROBAN-TTL-001" && f.status == RuleStatus::Fail));
+    assert!(eval_ttl_mainnet_ref
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-SOROBAN-TTL-003" && f.status == RuleStatus::Fail));
+
+    // 2c. Canonical sort order: findings across old and new rules are sorted by (rule_id, xdr_path, severity)
+    let mix_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.classic_account_merge]
+severity = "block"
+[rules.soroban_state_lifecycle]
+severity = "block"
+allow_restore_footprint = false
+[rules.classic_issuer_controls]
+severity = "block"
+allow_clawback = false
+"#,
+    )
+    .unwrap();
+    let mix_asset = Asset::CreditAlphanum4(AlphaNum4 {
+        asset_code: AssetCode4(*b"USDC"),
+        issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([5u8; 32]))),
+    });
+    let tx_mix = make_env(
+        vec![
+            Operation {
+                source_account: None,
+                body: OperationBody::RestoreFootprint(RestoreFootprintOp {
+                    ext: ExtensionPoint::V0,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::Clawback(ClawbackOp {
+                    asset: mix_asset,
+                    from: MuxedAccount::Ed25519(Uint256([6u8; 32])),
+                    amount: 100,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::AccountMerge(MuxedAccount::Ed25519(Uint256([9u8; 32]))),
+            },
+        ],
+        TransactionExt::V0,
+    );
+    let eval_mix = evaluate(
+        &mix_policy,
+        &inspect_env(&tx_mix, &net),
+        EvalOptions::default(),
+    )
+    .unwrap();
+    let ids: Vec<&str> = eval_mix
+        .findings
+        .iter()
+        .map(|f| f.rule_id.as_str())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "SC-CLASSIC-001",
+            "SC-CLASSIC-ISSUER-001",
+            "SC-SOROBAN-TTL-001"
+        ]
+    );
+
+    // 3. Classic issuer controls (SC-CLASSIC-ISSUER-001..004)
+    let issuer_policy = Policy::from_toml_str(
+        r#"
+schema_version = "1"
+[rules.classic_issuer_controls]
+severity = "block"
+allow_clawback = false
+allow_clawback_claimable_balance = false
+allow_set_trust_line_flags = false
+forbid_enabling_revocable_or_clawback_flags = true
+"#,
+    )
+    .unwrap();
+
+    let asset = Asset::CreditAlphanum4(AlphaNum4 {
+        asset_code: AssetCode4(*b"USDC"),
+        issuer: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([5u8; 32]))),
+    });
+    let tx_issuer = make_env(
+        vec![
+            Operation {
+                source_account: None,
+                body: OperationBody::Clawback(ClawbackOp {
+                    asset: asset.clone(),
+                    from: MuxedAccount::Ed25519(Uint256([6u8; 32])),
+                    amount: 100,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::ClawbackClaimableBalance(ClawbackClaimableBalanceOp {
+                    balance_id: ClaimableBalanceId::ClaimableBalanceIdTypeV0(Hash([7u8; 32])),
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::SetTrustLineFlags(SetTrustLineFlagsOp {
+                    trustor: AccountId(PublicKey::PublicKeyTypeEd25519(Uint256([8u8; 32]))),
+                    asset,
+                    clear_flags: 0,
+                    set_flags: 1,
+                }),
+            },
+            Operation {
+                source_account: None,
+                body: OperationBody::SetOptions(SetOptionsOp {
+                    inflation_dest: None,
+                    clear_flags: None,
+                    set_flags: Some(0x8),
+                    master_weight: None,
+                    low_threshold: None,
+                    med_threshold: None,
+                    high_threshold: None,
+                    home_domain: None,
+                    signer: None,
+                }),
+            },
+        ],
+        TransactionExt::V0,
+    );
+    let insp_issuer = inspect_env(&tx_issuer, &net);
+    let eval_issuer = evaluate(&issuer_policy, &insp_issuer, EvalOptions::default()).unwrap();
+    assert_eq!(eval_issuer.verdict, Verdict::Block);
+    for id in [
+        "SC-CLASSIC-ISSUER-001",
+        "SC-CLASSIC-ISSUER-002",
+        "SC-CLASSIC-ISSUER-003",
+        "SC-CLASSIC-ISSUER-004",
+    ] {
+        assert!(
+            eval_issuer.findings.iter().any(|f| f.rule_id == id),
+            "expected {id}"
+        );
+    }
+}

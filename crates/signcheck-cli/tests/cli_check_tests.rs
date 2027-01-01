@@ -268,3 +268,138 @@ severity = "block"
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_policy_validate_and_explain_work_and_fail_closed() {
+    let bin = env!("CARGO_BIN_EXE_stellar-signcheck");
+    let dir = std::env::temp_dir().join(format!("signcheck-m9b1-u1-{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let valid_pol = dir.join("valid.toml");
+    fs::write(
+        &valid_pol,
+        r#"schema_version = "1"
+name = "unit1-test"
+expected_network = "testnet"
+
+[rules.classic_account_merge]
+severity = "block"
+
+[rules.cap85_external_executables]
+severity = "block"
+on_indeterminate = "block"
+on_resolved = "allow"
+allowed_wasm_hashes = ["1111111111111111111111111111111111111111111111111111111111111111"]
+blocked_wasm_hashes = ["2222222222222222222222222222222222222222222222222222222222222222"]
+"#,
+    )
+    .unwrap();
+
+    let v_json = Command::new(bin)
+        .args([
+            "policy",
+            "validate",
+            "--policy",
+            valid_pol.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(v_json.status.code(), Some(0));
+    let parsed: serde_json::Value = serde_json::from_slice(&v_json.stdout).unwrap();
+    assert_eq!(parsed["valid"], true);
+
+    let e1 = Command::new(bin)
+        .args([
+            "policy",
+            "explain",
+            "--policy",
+            valid_pol.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    let e2 = Command::new(bin)
+        .args([
+            "policy",
+            "explain",
+            "--policy",
+            valid_pol.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(e1.status.code(), Some(0));
+    assert_eq!(e1.stdout, e2.stdout);
+    let exp: serde_json::Value = serde_json::from_slice(&e1.stdout).unwrap();
+    assert_eq!(exp["name"], "unit1-test");
+    assert_eq!(exp["enabled_rules"].as_array().unwrap().len(), 3);
+
+    let exp_out = dir.join("explain.txt");
+    let e_human = Command::new(bin)
+        .args([
+            "policy",
+            "explain",
+            "--policy",
+            valid_pol.to_str().unwrap(),
+            "--format",
+            "human",
+            "--out",
+            exp_out.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(e_human.status.code(), Some(0));
+    assert!(fs::read_to_string(&exp_out)
+        .unwrap()
+        .contains("StellarSigncheck Policy Explanation"));
+
+    let conflict_pol = dir.join("conflict.toml");
+    fs::write(
+        &conflict_pol,
+        r#"schema_version = "1"
+[rules.soroban_contracts]
+severity = "block"
+denylist = ["CAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDB3V"]
+[[rules.soroban_contracts.allowlist]]
+contract_id = "CAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDB3V"
+"#,
+    )
+    .unwrap();
+    let c_out = Command::new(bin)
+        .args([
+            "policy",
+            "validate",
+            "--policy",
+            conflict_pol.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(c_out.status.code(), Some(3));
+
+    let upper_pol = dir.join("upper.toml");
+    fs::write(
+        &upper_pol,
+        r#"schema_version = "1"
+[rules.cap85_external_executables]
+severity = "block"
+allowed_wasm_hashes = ["AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"]
+"#,
+    )
+    .unwrap();
+    let u_out = Command::new(bin)
+        .args([
+            "policy",
+            "validate",
+            "--policy",
+            upper_pol.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(u_out.status.code(), Some(3));
+
+    let _ = fs::remove_dir_all(&dir);
+}

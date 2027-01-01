@@ -133,6 +133,15 @@ pub struct RulesConfig {
     /// SC-CAP85-001: Externally managed executable reference (owner + tag).
     #[serde(default)]
     pub cap85_external_executables: Option<Cap85RuleConfig>,
+    /// SC-SOROBAN-RES-001..004: Soroban transaction resource ceilings.
+    #[serde(default)]
+    pub soroban_resources: Option<SorobanResourcesRuleConfig>,
+    /// SC-SOROBAN-TTL-001..003: Soroban state lifecycle (RestoreFootprint / ExtendFootprintTtl).
+    #[serde(default)]
+    pub soroban_state_lifecycle: Option<SorobanStateLifecycleRuleConfig>,
+    /// SC-CLASSIC-ISSUER-001..004: Classic issuer clawback and trustline/account flag controls.
+    #[serde(default)]
+    pub classic_issuer_controls: Option<ClassicIssuerControlsRuleConfig>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -331,6 +340,70 @@ pub struct Cap84RuleConfig {
     pub allow_underlying_contracts: Vec<String>,
 }
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SorobanResourcesRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default)]
+    pub max_resource_fee_stroops: Option<i64>,
+    #[serde(default)]
+    pub max_instructions: Option<u32>,
+    #[serde(default)]
+    pub max_read_only_keys: Option<usize>,
+    #[serde(default)]
+    pub max_read_write_keys: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SorobanStateLifecycleRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default = "default_true")]
+    pub allow_restore_footprint: bool,
+    #[serde(default = "default_true")]
+    pub allow_extend_ttl: bool,
+    #[serde(default)]
+    pub max_extend_to_ledgers_ahead: Option<u32>,
+}
+
+impl SorobanStateLifecycleRuleConfig {
+    pub fn effective_indeterminate_action(&self) -> IndeterminateAction {
+        self.on_indeterminate.unwrap_or(match self.severity {
+            Severity::Block => IndeterminateAction::Block,
+            Severity::Warn | Severity::Info => IndeterminateAction::Warn,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassicIssuerControlsRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default = "default_true")]
+    pub allow_clawback: bool,
+    #[serde(default = "default_true")]
+    pub allow_clawback_claimable_balance: bool,
+    #[serde(default = "default_true")]
+    pub allow_set_trust_line_flags: bool,
+    #[serde(default)]
+    pub forbid_enabling_revocable_or_clawback_flags: bool,
+}
+
 /// Validated, immutable policy ready for deterministic evaluation.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -491,14 +564,24 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
     }
 
     if let Some(sc) = &rules.soroban_contracts {
+        let mut allowed_ids = std::collections::BTreeSet::new();
         for entry in &sc.allowlist {
             validate_contract_strkey(
                 "rules.soroban_contracts.allowlist.contract_id",
                 &entry.contract_id,
             )?;
+            allowed_ids.insert(entry.contract_id.as_str());
         }
         for cid in &sc.denylist {
             validate_contract_strkey("rules.soroban_contracts.denylist", cid)?;
+            if allowed_ids.contains(cid.as_str()) {
+                return Err(PolicyError::InvalidValue {
+                    field: "rules.soroban_contracts".to_string(),
+                    detail: format!(
+                        "contract '{cid}' cannot appear in both allowlist and denylist"
+                    ),
+                });
+            }
         }
     }
 
@@ -520,6 +603,17 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
         }
         for h in &cap85.blocked_wasm_hashes {
             validate_wasm_hash_hex("rules.cap85_external_executables.blocked_wasm_hashes", h)?;
+        }
+    }
+
+    if let Some(res) = &rules.soroban_resources {
+        if let Some(fee) = res.max_resource_fee_stroops {
+            if fee < 0 {
+                return Err(PolicyError::InvalidValue {
+                    field: "rules.soroban_resources.max_resource_fee_stroops".to_string(),
+                    detail: "must be non-negative".to_string(),
+                });
+            }
         }
     }
 
@@ -547,12 +641,281 @@ fn validate_owner_strkey(field: &str, value: &str) -> Result<(), PolicyError> {
 }
 
 fn validate_wasm_hash_hex(field: &str, value: &str) -> Result<(), PolicyError> {
-    let valid = value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit());
+    let valid = value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
     if !valid {
         return Err(PolicyError::InvalidValue {
             field: field.to_string(),
-            detail: format!("expected 64-character hex Wasm hash, got '{value}'"),
+            detail: format!("expected 64-character lowercase hex Wasm hash, got '{value}'"),
         });
     }
     Ok(())
+}
+
+/// Deterministic summary of a single enabled rule in a policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyRuleExplanation {
+    pub rule_key: String,
+    pub severity: Severity,
+    pub summary: String,
+}
+
+/// Deterministic explanation of a validated TOML v1 policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PolicyExplanation {
+    pub name: Option<String>,
+    pub description: Option<String>,
+    pub schema_version: String,
+    pub policy_sha256: String,
+    pub expected_network: Option<String>,
+    pub expected_network_id: Option<String>,
+    pub enabled_rules: Vec<PolicyRuleExplanation>,
+    pub disabled_rules: Vec<String>,
+}
+
+impl Policy {
+    /// Produce a deterministic explanation of enabled and disabled rules.
+    pub fn explain(&self) -> PolicyExplanation {
+        let mut enabled_rules = Vec::new();
+        let mut disabled_rules = Vec::new();
+        let r = &self.rules;
+
+        if let Some(net_id) = &self.expected_network_id {
+            let alias = self
+                .expected_network_alias
+                .map(|a| a.as_str().to_string())
+                .unwrap_or_else(|| "custom".to_string());
+            enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "expected_network".to_string(),
+                severity: Severity::Block,
+                summary: format!("alias={alias}, network_id={net_id}"),
+            });
+        } else {
+            disabled_rules.push("expected_network".to_string());
+        }
+
+        macro_rules! push_simple {
+            ($opt:expr, $key:expr, $desc:expr) => {
+                match $opt {
+                    Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                        rule_key: $key.to_string(),
+                        severity: cfg.severity,
+                        summary: $desc.to_string(),
+                    }),
+                    _ => disabled_rules.push($key.to_string()),
+                }
+            };
+        }
+
+        push_simple!(
+            &r.classic_account_merge,
+            "classic_account_merge",
+            "disallow AccountMerge"
+        );
+        push_simple!(
+            &r.classic_set_options_signers,
+            "classic_set_options_signers",
+            "flag SetOptions signer/weight/threshold mutations"
+        );
+        push_simple!(
+            &r.classic_set_options_flags,
+            "classic_set_options_flags",
+            "flag SetOptions account flag mutations"
+        );
+
+        match &r.classic_change_trust {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "classic_change_trust".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "disallow_max_limit={}, max_limit_stroops={}",
+                    cfg.disallow_max_limit,
+                    cfg.max_limit_stroops
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("classic_change_trust".to_string()),
+        }
+
+        push_simple!(
+            &r.classic_clawback,
+            "classic_clawback",
+            "disallow Clawback and ClawbackClaimableBalance"
+        );
+
+        match &r.classic_max_fee {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "classic_max_fee".to_string(),
+                severity: cfg.severity,
+                summary: format!("max_fee_stroops={}", cfg.max_fee_stroops),
+            }),
+            _ => disabled_rules.push("classic_max_fee".to_string()),
+        }
+
+        match &r.classic_time_bounds {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "classic_time_bounds".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "require={}, disallow_open_max={}, max_window_secs={}",
+                    cfg.require_time_bounds,
+                    cfg.disallow_open_max_time,
+                    cfg.max_validity_window_secs
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("classic_time_bounds".to_string()),
+        }
+
+        match &r.soroban_sub_invocations {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_sub_invocations".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "max_depth={}, disallowed_sub_contracts={}",
+                    cfg.max_depth
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.disallowed_sub_contracts.len()
+                ),
+            }),
+            _ => disabled_rules.push("soroban_sub_invocations".to_string()),
+        }
+
+        match &r.soroban_contracts {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_contracts".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allowlist={}, denylist={}",
+                    cfg.allowlist.len(),
+                    cfg.denylist.len()
+                ),
+            }),
+            _ => disabled_rules.push("soroban_contracts".to_string()),
+        }
+
+        match &r.soroban_auth_expiration {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_auth_expiration".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "max_expiration_ledger={}, max_relative_ledgers={}",
+                    cfg.max_expiration_ledger
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_relative_ledgers
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("soroban_auth_expiration".to_string()),
+        }
+
+        push_simple!(
+            &r.soroban_deployments,
+            "soroban_deployments",
+            "disallow contract deployment and Wasm upload"
+        );
+
+        match &r.soroban_footprint_writes {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_footprint_writes".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "disallow_instance={}, disallow_code={}, disallowed_prefixes={}",
+                    cfg.disallow_contract_instance_writes,
+                    cfg.disallow_contract_code_writes,
+                    cfg.disallowed_key_prefixes.len()
+                ),
+            }),
+            _ => disabled_rules.push("soroban_footprint_writes".to_string()),
+        }
+
+        match &r.cap84_muxed_contracts {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "cap84_muxed_contracts".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allow_underlying_contracts={}",
+                    cfg.allow_underlying_contracts.len()
+                ),
+            }),
+            _ => disabled_rules.push("cap84_muxed_contracts".to_string()),
+        }
+
+        match &r.cap85_external_executables {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "cap85_external_executables".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "on_resolved={:?}, allowed_owners={}, allowed_hashes={}, blocked_hashes={}",
+                    cfg.on_resolved,
+                    cfg.allowed_owners.len(),
+                    cfg.allowed_wasm_hashes.len(),
+                    cfg.blocked_wasm_hashes.len()
+                ),
+            }),
+            _ => disabled_rules.push("cap85_external_executables".to_string()),
+        }
+
+        match &r.soroban_resources {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_resources".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "max_fee={}, max_instructions={}, max_ro={}, max_rw={}",
+                    cfg.max_resource_fee_stroops
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_instructions
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_read_only_keys
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_read_write_keys
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("soroban_resources".to_string()),
+        }
+
+        match &r.soroban_state_lifecycle {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_state_lifecycle".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allow_restore={}, allow_extend_ttl={}, max_extend_ahead={}",
+                    cfg.allow_restore_footprint,
+                    cfg.allow_extend_ttl,
+                    cfg.max_extend_to_ledgers_ahead
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("soroban_state_lifecycle".to_string()),
+        }
+
+        match &r.classic_issuer_controls {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "classic_issuer_controls".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allow_clawback={}, allow_clawback_cb={}, allow_set_tl_flags={}, forbid_revocable_or_clawback_flags={}",
+                    cfg.allow_clawback,
+                    cfg.allow_clawback_claimable_balance,
+                    cfg.allow_set_trust_line_flags,
+                    cfg.forbid_enabling_revocable_or_clawback_flags
+                ),
+            }),
+            _ => disabled_rules.push("classic_issuer_controls".to_string()),
+        }
+
+        PolicyExplanation {
+            name: self.name.clone(),
+            description: self.description.clone(),
+            schema_version: self.schema_version.clone(),
+            policy_sha256: self.policy_sha256.clone(),
+            expected_network: self.expected_network_alias.map(|a| a.as_str().to_string()),
+            expected_network_id: self.expected_network_id.clone(),
+            enabled_rules,
+            disabled_rules,
+        }
+    }
 }
