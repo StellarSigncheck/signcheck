@@ -133,6 +133,15 @@ pub struct RulesConfig {
     /// SC-CAP85-001: Externally managed executable reference (owner + tag).
     #[serde(default)]
     pub cap85_external_executables: Option<Cap85RuleConfig>,
+    /// SC-SOROBAN-RES-001..004: Soroban transaction resource ceilings.
+    #[serde(default)]
+    pub soroban_resources: Option<SorobanResourcesRuleConfig>,
+    /// SC-SOROBAN-TTL-001..003: Soroban state lifecycle (RestoreFootprint / ExtendFootprintTtl).
+    #[serde(default)]
+    pub soroban_state_lifecycle: Option<SorobanStateLifecycleRuleConfig>,
+    /// SC-CLASSIC-ISSUER-001..004: Classic issuer clawback and trustline/account flag controls.
+    #[serde(default)]
+    pub classic_issuer_controls: Option<ClassicIssuerControlsRuleConfig>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -329,6 +338,70 @@ pub struct Cap84RuleConfig {
     /// Optional allowlist of underlying C... contract IDs permitted to appear as W... muxed addresses.
     #[serde(default)]
     pub allow_underlying_contracts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SorobanResourcesRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default)]
+    pub max_resource_fee_stroops: Option<i64>,
+    #[serde(default)]
+    pub max_instructions: Option<u32>,
+    #[serde(default)]
+    pub max_read_only_keys: Option<usize>,
+    #[serde(default)]
+    pub max_read_write_keys: Option<usize>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SorobanStateLifecycleRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default = "default_true")]
+    pub allow_restore_footprint: bool,
+    #[serde(default = "default_true")]
+    pub allow_extend_ttl: bool,
+    #[serde(default)]
+    pub max_extend_to_ledgers_ahead: Option<u32>,
+}
+
+impl SorobanStateLifecycleRuleConfig {
+    pub fn effective_indeterminate_action(&self) -> IndeterminateAction {
+        self.on_indeterminate.unwrap_or(match self.severity {
+            Severity::Block => IndeterminateAction::Block,
+            Severity::Warn | Severity::Info => IndeterminateAction::Warn,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ClassicIssuerControlsRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
+    #[serde(default = "default_true")]
+    pub allow_clawback: bool,
+    #[serde(default = "default_true")]
+    pub allow_clawback_claimable_balance: bool,
+    #[serde(default = "default_true")]
+    pub allow_set_trust_line_flags: bool,
+    #[serde(default)]
+    pub forbid_enabling_revocable_or_clawback_flags: bool,
 }
 
 /// Validated, immutable policy ready for deterministic evaluation.
@@ -530,6 +603,17 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
         }
         for h in &cap85.blocked_wasm_hashes {
             validate_wasm_hash_hex("rules.cap85_external_executables.blocked_wasm_hashes", h)?;
+        }
+    }
+
+    if let Some(res) = &rules.soroban_resources {
+        if let Some(fee) = res.max_resource_fee_stroops {
+            if fee < 0 {
+                return Err(PolicyError::InvalidValue {
+                    field: "rules.soroban_resources.max_resource_fee_stroops".to_string(),
+                    detail: "must be non-negative".to_string(),
+                });
+            }
         }
     }
 
@@ -772,6 +856,55 @@ impl Policy {
                 ),
             }),
             _ => disabled_rules.push("cap85_external_executables".to_string()),
+        }
+
+        match &r.soroban_resources {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_resources".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "max_fee={}, max_instructions={}, max_ro={}, max_rw={}",
+                    cfg.max_resource_fee_stroops
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_instructions
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_read_only_keys
+                        .map_or_else(|| "none".to_string(), |v| v.to_string()),
+                    cfg.max_read_write_keys
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("soroban_resources".to_string()),
+        }
+
+        match &r.soroban_state_lifecycle {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_state_lifecycle".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allow_restore={}, allow_extend_ttl={}, max_extend_ahead={}",
+                    cfg.allow_restore_footprint,
+                    cfg.allow_extend_ttl,
+                    cfg.max_extend_to_ledgers_ahead
+                        .map_or_else(|| "none".to_string(), |v| v.to_string())
+                ),
+            }),
+            _ => disabled_rules.push("soroban_state_lifecycle".to_string()),
+        }
+
+        match &r.classic_issuer_controls {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "classic_issuer_controls".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allow_clawback={}, allow_clawback_cb={}, allow_set_tl_flags={}, forbid_revocable_or_clawback_flags={}",
+                    cfg.allow_clawback,
+                    cfg.allow_clawback_claimable_balance,
+                    cfg.allow_set_trust_line_flags,
+                    cfg.forbid_enabling_revocable_or_clawback_flags
+                ),
+            }),
+            _ => disabled_rules.push("classic_issuer_controls".to_string()),
         }
 
         PolicyExplanation {

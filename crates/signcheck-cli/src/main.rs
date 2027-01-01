@@ -966,5 +966,8 @@ fn count_configured_rules(policy: &Policy) -> usize {
     n += usize::from(r.soroban_footprint_writes.is_some());
     n += usize::from(r.cap84_muxed_contracts.is_some());
     n += usize::from(r.cap85_external_executables.is_some());
+    n += usize::from(r.soroban_resources.is_some());
+    n += usize::from(r.soroban_state_lifecycle.is_some());
+    n += usize::from(r.classic_issuer_controls.is_some());
     n
 }

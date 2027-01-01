@@ -495,6 +495,74 @@ const SARIF_RULES: &[SarifRuleDef] = &[
         short_description: "Declared network_id does not match policy expected_network_id",
         default_level: "error",
     },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-001",
+        name: "SorobanResourceFeeLimit",
+        short_description: "Soroban resource fee exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-002",
+        name: "SorobanInstructionsLimit",
+        short_description: "Soroban CPU instructions exceed policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-003",
+        name: "SorobanReadOnlyFootprintLimit",
+        short_description: "Soroban read-only footprint key count exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-RES-004",
+        name: "SorobanReadWriteFootprintLimit",
+        short_description: "Soroban read-write footprint key count exceeds policy ceiling",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-TTL-001",
+        name: "SorobanRestoreFootprint",
+        short_description: "Soroban RestoreFootprint operation disallowed by policy",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-TTL-002",
+        name: "SorobanExtendFootprintTtl",
+        short_description: "Soroban ExtendFootprintTtl operation disallowed by policy",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-TTL-003",
+        name: "SorobanExtendFootprintTtlBound",
+        short_description:
+            "Soroban ExtendFootprintTtl extend_to exceeds policy bound or lacks reference ledger",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-001",
+        name: "ClassicIssuerClawback",
+        short_description: "Classic Clawback operation disallowed by issuer controls",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-002",
+        name: "ClassicIssuerClawbackClaimableBalance",
+        short_description:
+            "Classic ClawbackClaimableBalance operation disallowed by issuer controls",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-003",
+        name: "ClassicIssuerSetTrustLineFlags",
+        short_description: "Classic SetTrustLineFlags operation disallowed by issuer controls",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-CLASSIC-ISSUER-004",
+        name: "ClassicIssuerAccountFlags",
+        short_description: "SetOptions enables AUTH_REVOCABLE or AUTH_CLAWBACK_ENABLED flag",
+        default_level: "error",
+    },
 ];
 
 /// Render a deterministic SARIF 2.1.0 document with a trailing newline.

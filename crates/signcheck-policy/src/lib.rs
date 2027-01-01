@@ -9,8 +9,9 @@ pub use eval::{
 };
 pub use schema::{
     AuthExpirationRuleConfig, Cap84RuleConfig, Cap85OnResolved, Cap85RuleConfig,
-    ChangeTrustRuleConfig, ContractFunctionAllow, FootprintWriteRuleConfig, IndeterminateAction,
-    MaxFeeRuleConfig, Policy, PolicyExplanation, PolicyFile, PolicyNetworkAlias,
-    PolicyRuleExplanation, RulesConfig, Severity, SimpleRuleConfig, SorobanContractsRuleConfig,
+    ChangeTrustRuleConfig, ClassicIssuerControlsRuleConfig, ContractFunctionAllow,
+    FootprintWriteRuleConfig, IndeterminateAction, MaxFeeRuleConfig, Policy, PolicyExplanation,
+    PolicyFile, PolicyNetworkAlias, PolicyRuleExplanation, RulesConfig, Severity, SimpleRuleConfig,
+    SorobanContractsRuleConfig, SorobanResourcesRuleConfig, SorobanStateLifecycleRuleConfig,
     SubInvocationRuleConfig, TimeBoundsRuleConfig, MAX_POLICY_FILE_BYTES, SUPPORTED_SCHEMA_VERSION,
 };

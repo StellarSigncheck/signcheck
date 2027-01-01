@@ -156,6 +156,16 @@ pub enum OperationDetail {
     ClawbackClaimableBalance {
         balance_id: String,
     },
+    SetTrustLineFlags {
+        trustor: String,
+        asset: String,
+        set_flags: u32,
+        clear_flags: u32,
+    },
+    RestoreFootprint {},
+    ExtendFootprintTtl {
+        extend_to: u32,
+    },
     InvokeHostFunction {
         host_function_type: String,
         contract_id: Option<String>,
@@ -170,6 +180,9 @@ pub enum OperationDetail {
 #[derive(Debug, Clone, Serialize)]
 pub struct SorobanSummary {
     pub resource_fee_stroops: i64,
+    pub instructions: u32,
+    pub read_bytes: u32,
+    pub write_bytes: u32,
     pub footprint: FootprintSummary,
 }
 
@@ -592,6 +605,9 @@ fn extract_tx_v1(
             }
             Some(SorobanSummary {
                 resource_fee_stroops: data.resource_fee,
+                instructions: data.resources.instructions,
+                read_bytes: data.resources.disk_read_bytes,
+                write_bytes: data.resources.write_bytes,
                 footprint: FootprintSummary {
                     read_only,
                     read_write,
@@ -727,6 +743,25 @@ fn extract_operations(
                 "clawback_claimable_balance".to_string(),
                 OperationDetail::ClawbackClaimableBalance {
                     balance_id: format!("{:?}", ccb.balance_id),
+                },
+            ),
+            OperationBody::SetTrustLineFlags(stf) => (
+                "set_trust_line_flags".to_string(),
+                OperationDetail::SetTrustLineFlags {
+                    trustor: format_account_id(&stf.trustor),
+                    asset: format_asset(&stf.asset),
+                    set_flags: stf.set_flags,
+                    clear_flags: stf.clear_flags,
+                },
+            ),
+            OperationBody::RestoreFootprint(_) => (
+                "restore_footprint".to_string(),
+                OperationDetail::RestoreFootprint {},
+            ),
+            OperationBody::ExtendFootprintTtl(ext) => (
+                "extend_footprint_ttl".to_string(),
+                OperationDetail::ExtendFootprintTtl {
+                    extend_to: ext.extend_to,
                 },
             ),
             OperationBody::InvokeHostFunction(ihf) => {
