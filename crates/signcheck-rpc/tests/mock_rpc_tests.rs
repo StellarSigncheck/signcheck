@@ -8,7 +8,10 @@ use std::time::Duration;
 use base64::Engine;
 use serde_json::{json, Value};
 use signcheck_policy::Cap85ResolutionStatus;
-use signcheck_rpc::{enrich_inspection, RpcClient, RpcConfig, RpcError, MAX_RESPONSE_BYTES};
+use signcheck_rpc::{
+    enrich_inspection, ContractWasmResolutionStatus, RpcClient, RpcConfig, RpcError,
+    MAX_RESPONSE_BYTES,
+};
 use signcheck_xdr::{
     inspect_bytes, InputFormat, NetworkAlias, NetworkContext, PayloadType, TESTNET_PASSPHRASE,
 };
@@ -687,4 +690,231 @@ fn spoofed_pass1_and_pass2_xdr_entries_fail_closed() {
             .status,
         Cap85ResolutionStatus::IndeterminateMissingCode
     );
+}
+
+fn make_contract_instance_entry(
+    contract_bytes: [u8; 32],
+    executable: ContractExecutable,
+    live_until: Option<u32>,
+) -> (String, (String, Option<u32>)) {
+    let sc_addr = ScAddress::Contract(stellar_xdr::ContractId(Hash(contract_bytes)));
+    let lk = LedgerKey::ContractData(LedgerKeyContractData {
+        contract: sc_addr.clone(),
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+    });
+    let ld = LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: sc_addr,
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::ContractInstance(stellar_xdr::ScContractInstance {
+            executable,
+            storage: None,
+        }),
+    });
+    (
+        base64::engine::general_purpose::STANDARD.encode(lk.to_xdr(Limits::none()).unwrap()),
+        (
+            base64::engine::general_purpose::STANDARD.encode(ld.to_xdr(Limits::none()).unwrap()),
+            live_until,
+        ),
+    )
+}
+
+fn invoke_contract_with_sub_auth_report(
+    top_contract: [u8; 32],
+    sub_contract: [u8; 32],
+) -> signcheck_xdr::InspectionReport {
+    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256([1u8; 32])),
+            fee: 1000,
+            seq_num: SequenceNumber(1),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                    host_function: HostFunction::InvokeContract(stellar_xdr::InvokeContractArgs {
+                        contract_address: ScAddress::Contract(stellar_xdr::ContractId(Hash(
+                            top_contract,
+                        ))),
+                        function_name: stellar_xdr::ScSymbol(b"swap".to_vec().try_into().unwrap()),
+                        args: VecM::default(),
+                    }),
+                    auth: vec![stellar_xdr::SorobanAuthorizationEntry {
+                        credentials: stellar_xdr::SorobanCredentials::SourceAccount,
+                        root_invocation: stellar_xdr::SorobanAuthorizedInvocation {
+                            function: stellar_xdr::SorobanAuthorizedFunction::ContractFn(
+                                stellar_xdr::InvokeContractArgs {
+                                    contract_address: ScAddress::Contract(stellar_xdr::ContractId(
+                                        Hash(top_contract),
+                                    )),
+                                    function_name: stellar_xdr::ScSymbol(
+                                        b"swap".to_vec().try_into().unwrap(),
+                                    ),
+                                    args: VecM::default(),
+                                },
+                            ),
+                            sub_invocations: vec![stellar_xdr::SorobanAuthorizedInvocation {
+                                function: stellar_xdr::SorobanAuthorizedFunction::ContractFn(
+                                    stellar_xdr::InvokeContractArgs {
+                                        contract_address: ScAddress::Contract(
+                                            stellar_xdr::ContractId(Hash(sub_contract)),
+                                        ),
+                                        function_name: stellar_xdr::ScSymbol(
+                                            b"transfer".to_vec().try_into().unwrap(),
+                                        ),
+                                        args: VecM::default(),
+                                    },
+                                ),
+                                sub_invocations: VecM::default(),
+                            }]
+                            .try_into()
+                            .unwrap(),
+                        },
+                    }]
+                    .try_into()
+                    .unwrap(),
+                }),
+            }]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        },
+        signatures: VecM::default(),
+    });
+    let raw = env.to_xdr(Limits::none()).unwrap();
+    inspect_bytes(
+        &raw,
+        InputFormat::Binary,
+        PayloadType::Envelope,
+        &NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap(),
+        "0.2.0",
+    )
+    .unwrap()
+}
+
+#[test]
+fn contract_instance_wasm_resolution_covers_wasm_sac_missing_and_spoofed() {
+    let top_bytes = [0x11; 32];
+    let sub_bytes = [0x22; 32];
+    let wasm_hash = [0xcd; 32];
+    let wasm_hex = hex::encode(wasm_hash);
+    let top_strkey =
+        stellar_strkey::Strkey::Contract(stellar_strkey::Contract(top_bytes)).to_string();
+    let sub_strkey =
+        stellar_strkey::Strkey::Contract(stellar_strkey::Contract(sub_bytes)).to_string();
+    let top_strkey = top_strkey.as_str();
+    let sub_strkey = sub_strkey.as_str();
+
+    let rep = invoke_contract_with_sub_auth_report(top_bytes, sub_bytes);
+    let net = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
+
+    // 1. Top = Wasm, Sub = StellarAsset -> deduplicated & deterministically sorted
+    let mut entries = HashMap::new();
+    let (k1, v1) = make_contract_instance_entry(
+        top_bytes,
+        ContractExecutable::Wasm(Hash(wasm_hash)),
+        Some(9500),
+    );
+    let (k2, v2) =
+        make_contract_instance_entry(sub_bytes, ContractExecutable::StellarAsset, Some(9600));
+    entries.insert(k1, v1);
+    entries.insert(k2, v2);
+
+    let client = RpcClient::new(RpcConfig {
+        url: spawn_mock_rpc(
+            MockBehavior {
+                entries,
+                ..MockBehavior::default()
+            },
+            4,
+        ),
+        timeout_ms: 5000,
+        headers: vec![],
+        allow_insecure_http: true,
+    })
+    .unwrap();
+    let enriched = enrich_inspection(&client, &rep, &net).unwrap();
+    assert_eq!(enriched.contract_wasm_resolutions.len(), 2);
+    // Deterministic lexicographical order by contract_id
+    assert!(
+        enriched.contract_wasm_resolutions[0].contract_id
+            < enriched.contract_wasm_resolutions[1].contract_id
+    );
+    let top_res = enriched
+        .contract_wasm_resolutions
+        .iter()
+        .find(|r| r.contract_id == top_strkey)
+        .unwrap();
+    assert_eq!(top_res.status, ContractWasmResolutionStatus::ResolvedWasm);
+    assert_eq!(
+        top_res.resolved_wasm_hash.as_deref(),
+        Some(wasm_hex.as_str())
+    );
+    assert_eq!(top_res.live_until_ledger_seq, Some(9500));
+    assert!(top_res.instance_mutable_toctou);
+
+    let sub_res = enriched
+        .contract_wasm_resolutions
+        .iter()
+        .find(|r| r.contract_id == sub_strkey)
+        .unwrap();
+    assert_eq!(
+        sub_res.status,
+        ContractWasmResolutionStatus::ResolvedStellarAsset
+    );
+    assert_eq!(sub_res.resolved_wasm_hash, None);
+
+    // 2. Missing entries -> NotFound
+    let c_miss = RpcClient::new(RpcConfig {
+        url: spawn_mock_rpc(MockBehavior::default(), 4),
+        timeout_ms: 5000,
+        headers: vec![],
+        allow_insecure_http: true,
+    })
+    .unwrap();
+    let e_miss = enrich_inspection(&c_miss, &rep, &net).unwrap();
+    assert_eq!(e_miss.contract_wasm_resolutions.len(), 2);
+    assert!(e_miss
+        .contract_wasm_resolutions
+        .iter()
+        .all(|r| r.status == ContractWasmResolutionStatus::NotFound));
+
+    // 3. Spoofed contract identity in returned XDR -> Unresolved
+    let mut spoof_entries = HashMap::new();
+    let (k_req, _) = make_contract_instance_entry(
+        top_bytes,
+        ContractExecutable::Wasm(Hash(wasm_hash)),
+        Some(9500),
+    );
+    let (_, v_spoof) = make_contract_instance_entry(
+        [0x99; 32],
+        ContractExecutable::Wasm(Hash(wasm_hash)),
+        Some(9500),
+    );
+    spoof_entries.insert(k_req, v_spoof);
+    let c_spoof = RpcClient::new(RpcConfig {
+        url: spawn_mock_rpc(
+            MockBehavior {
+                entries: spoof_entries,
+                ..MockBehavior::default()
+            },
+            4,
+        ),
+        timeout_ms: 5000,
+        headers: vec![],
+        allow_insecure_http: true,
+    })
+    .unwrap();
+    let e_spoof = enrich_inspection(&c_spoof, &rep, &net).unwrap();
+    let spoof_top = e_spoof
+        .contract_wasm_resolutions
+        .iter()
+        .find(|r| r.contract_id == top_strkey)
+        .unwrap();
+    assert_eq!(spoof_top.status, ContractWasmResolutionStatus::Unresolved);
+    assert_eq!(spoof_top.resolved_wasm_hash, None);
 }
