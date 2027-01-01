@@ -460,6 +460,33 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                 .as_ref()
                 .map(|e| e.cap85_resolutions.clone())
                 .unwrap_or_default();
+            let contract_wasm_resolutions = rpc_enrichment
+                .as_ref()
+                .map(|e| {
+                    e.contract_wasm_resolutions
+                        .iter()
+                        .map(|r| signcheck_policy::ContractWasmInfo {
+                            contract_id: r.contract_id.clone(),
+                            status: match r.status {
+                                signcheck_rpc::ContractWasmResolutionStatus::ResolvedWasm => {
+                                    signcheck_policy::ContractWasmStatus::ResolvedWasm
+                                }
+                                signcheck_rpc::ContractWasmResolutionStatus::ResolvedStellarAsset => {
+                                    signcheck_policy::ContractWasmStatus::ResolvedStellarAsset
+                                }
+                                signcheck_rpc::ContractWasmResolutionStatus::NotFound => {
+                                    signcheck_policy::ContractWasmStatus::NotFound
+                                }
+                                signcheck_rpc::ContractWasmResolutionStatus::Unresolved => {
+                                    signcheck_policy::ContractWasmStatus::Unresolved
+                                }
+                            },
+                            resolved_wasm_hash: r.resolved_wasm_hash.clone(),
+                            resolved_at_ledger: r.resolved_at_ledger,
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             let eval = evaluate(
                 &policy,
                 &insp,
@@ -467,6 +494,7 @@ fn run(cli: Cli) -> Result<u8, CliError> {
                     fail_on_warn,
                     reference_ledger: effective_ref_ledger,
                     cap85_resolutions,
+                    contract_wasm_resolutions,
                 },
             )?;
             let exit_code = match eval.verdict {
@@ -969,5 +997,6 @@ fn count_configured_rules(policy: &Policy) -> usize {
     n += usize::from(r.soroban_resources.is_some());
     n += usize::from(r.soroban_state_lifecycle.is_some());
     n += usize::from(r.classic_issuer_controls.is_some());
+    n += usize::from(r.soroban_contract_wasm.is_some());
     n
 }

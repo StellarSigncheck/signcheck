@@ -7,5 +7,8 @@ pub use client::{
     LedgerEntryResult, RpcClient, RpcConfig, DEFAULT_RPC_TIMEOUT_MS, MAX_LEDGER_KEYS_PER_CALL,
     MAX_RESPONSE_BYTES, MAX_RPC_TIMEOUT_MS,
 };
-pub use enrich::{enrich_inspection, RpcEnrichmentReport, SourceAccountContext};
+pub use enrich::{
+    enrich_inspection, ContractWasmResolution, ContractWasmResolutionStatus, RpcEnrichmentReport,
+    SourceAccountContext,
+};
 pub use error::RpcError;

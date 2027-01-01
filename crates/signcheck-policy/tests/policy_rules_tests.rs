@@ -921,6 +921,7 @@ on_resolved = "warn"
         EvalOptions {
             fail_on_warn: false,
             reference_ledger: None,
+            contract_wasm_resolutions: Vec::new(),
             cap85_resolutions: vec![
                 Cap85ResolutionResult {
                     xdr_path: rep.observations.cap85_executables[0].xdr_path.clone(),
@@ -1247,4 +1248,209 @@ forbid_enabling_revocable_or_clawback_flags = true
             "expected {id}"
         );
     }
+}
+
+#[test]
+fn soroban_contract_wasm_rule_allowlist_denylist_sac_and_indeterminate() {
+    use signcheck_policy::{ContractWasmInfo, ContractWasmStatus, IndeterminateAction};
+
+    let net = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
+    let cid_bytes = [0x33; 32];
+    let cid_str = stellar_strkey::Strkey::Contract(stellar_strkey::Contract(cid_bytes))
+        .to_string()
+        .to_string();
+    let tx_invoke = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256([1u8; 32])),
+            fee: 1000,
+            seq_num: SequenceNumber(1),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                    host_function: HostFunction::InvokeContract(InvokeContractArgs {
+                        contract_address: ScAddress::Contract(ContractId(Hash(cid_bytes))),
+                        function_name: ScSymbol(b"swap".to_vec().try_into().unwrap()),
+                        args: VecM::default(),
+                    }),
+                    auth: VecM::default(),
+                }),
+            }]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        },
+        signatures: VecM::default(),
+    });
+    let insp = inspect_env(&tx_invoke, &net);
+
+    let good_hash = "a".repeat(64);
+    let bad_hash = "b".repeat(64);
+
+    // 1. Overlap between allowed_wasm_hashes and blocked_wasm_hashes is rejected
+    let overlap = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_contract_wasm]
+allowed_wasm_hashes = ["{good_hash}"]
+blocked_wasm_hashes = ["{good_hash}"]
+"#
+    ));
+    assert!(overlap.is_err());
+
+    let policy = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_contract_wasm]
+severity = "block"
+on_indeterminate = "block"
+allow_stellar_asset_contract = false
+allowed_wasm_hashes = ["{good_hash}"]
+blocked_wasm_hashes = ["{bad_hash}"]
+"#
+    ))
+    .unwrap();
+
+    // Explain includes soroban_contract_wasm
+    let exp = policy.explain();
+    assert!(exp
+        .enabled_rules
+        .iter()
+        .any(|r| r.rule_key == "soroban_contract_wasm"));
+
+    // 2. Offline (no RPC resolutions) -> SC-SOROBAN-WASM-004 Indeterminate -> BLOCK
+    let eval_off = evaluate(&policy, &insp, EvalOptions::default()).unwrap();
+    assert_eq!(eval_off.verdict, Verdict::Block);
+    assert!(eval_off
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-SOROBAN-WASM-004" && f.status == RuleStatus::Indeterminate));
+
+    // 3. Allowed Wasm hash -> PASS
+    let eval_pass = evaluate(
+        &policy,
+        &insp,
+        EvalOptions {
+            contract_wasm_resolutions: vec![ContractWasmInfo {
+                contract_id: cid_str.clone(),
+                status: ContractWasmStatus::ResolvedWasm,
+                resolved_wasm_hash: Some(good_hash.clone()),
+                resolved_at_ledger: 5000,
+            }],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_pass.verdict, Verdict::Pass);
+
+    // 4. Blocked Wasm hash -> SC-SOROBAN-WASM-001 -> BLOCK
+    let eval_block = evaluate(
+        &policy,
+        &insp,
+        EvalOptions {
+            contract_wasm_resolutions: vec![ContractWasmInfo {
+                contract_id: cid_str.clone(),
+                status: ContractWasmStatus::ResolvedWasm,
+                resolved_wasm_hash: Some(bad_hash),
+                resolved_at_ledger: 5000,
+            }],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_block.verdict, Verdict::Block);
+    assert!(eval_block
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-SOROBAN-WASM-001" && f.status == RuleStatus::Fail));
+
+    // 5. Unlisted Wasm hash -> SC-SOROBAN-WASM-002 -> BLOCK
+    let eval_unlisted = evaluate(
+        &policy,
+        &insp,
+        EvalOptions {
+            contract_wasm_resolutions: vec![ContractWasmInfo {
+                contract_id: cid_str.clone(),
+                status: ContractWasmStatus::ResolvedWasm,
+                resolved_wasm_hash: Some("c".repeat(64)),
+                resolved_at_ledger: 5000,
+            }],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_unlisted.verdict, Verdict::Block);
+    assert!(eval_unlisted
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-SOROBAN-WASM-002" && f.status == RuleStatus::Fail));
+
+    // 6. Disallowed Stellar Asset Contract -> SC-SOROBAN-WASM-003 -> BLOCK
+    let eval_sac = evaluate(
+        &policy,
+        &insp,
+        EvalOptions {
+            contract_wasm_resolutions: vec![ContractWasmInfo {
+                contract_id: cid_str,
+                status: ContractWasmStatus::ResolvedStellarAsset,
+                resolved_wasm_hash: None,
+                resolved_at_ledger: 5000,
+            }],
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_sac.verdict, Verdict::Block);
+    assert!(eval_sac
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "SC-SOROBAN-WASM-003" && f.status == RuleStatus::Fail));
+
+    // 7. Default on_indeterminate derives from severity when omitted:
+    //    severity = "warn" -> IndeterminateAction::Warn (Pass unless --fail-on-warn)
+    //    severity = "block" -> IndeterminateAction::Block (Block offline)
+    let warn_default_policy = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_contract_wasm]
+severity = "warn"
+allowed_wasm_hashes = ["{good_hash}"]
+"#
+    ))
+    .unwrap();
+    let eval_warn_off = evaluate(&warn_default_policy, &insp, EvalOptions::default()).unwrap();
+    assert_eq!(eval_warn_off.verdict, Verdict::Pass);
+    assert!(eval_warn_off.rule_results.iter().any(|r| {
+        r.rule_id == "SC-SOROBAN-WASM-004"
+            && r.status == RuleStatus::Indeterminate
+            && r.on_indeterminate == IndeterminateAction::Warn
+    }));
+    let eval_warn_strict = evaluate(
+        &warn_default_policy,
+        &insp,
+        EvalOptions {
+            fail_on_warn: true,
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_warn_strict.verdict, Verdict::Block);
+
+    let block_default_policy = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_contract_wasm]
+severity = "block"
+allowed_wasm_hashes = ["{good_hash}"]
+"#
+    ))
+    .unwrap();
+    let eval_block_off = evaluate(&block_default_policy, &insp, EvalOptions::default()).unwrap();
+    assert_eq!(eval_block_off.verdict, Verdict::Block);
+    assert!(eval_block_off.rule_results.iter().any(|r| {
+        r.rule_id == "SC-SOROBAN-WASM-004"
+            && r.status == RuleStatus::Indeterminate
+            && r.on_indeterminate == IndeterminateAction::Block
+    }));
 }

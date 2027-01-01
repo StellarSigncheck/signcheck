@@ -3,12 +3,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use base64::Engine;
 use serde::Serialize;
 use signcheck_policy::{Cap85ResolutionResult, Cap85ResolutionStatus};
-use signcheck_xdr::{derive_network_id, InspectionReport, NetworkContext, OperationDetail};
+use signcheck_xdr::{
+    derive_network_id, AuthInvocationNode, InspectionReport, NetworkContext, OperationDetail,
+};
 use stellar_strkey::Strkey;
 use stellar_xdr::{
-    AccountId, ContractDataDurability, ContractId, Hash, LedgerEntryData, LedgerKey,
-    LedgerKeyAccount, LedgerKeyContractCode, LedgerKeyContractData, Limits, PublicKey, ReadXdr,
-    ScAddress, ScString, ScVal, Uint256, WriteXdr,
+    AccountId, ContractDataDurability, ContractExecutable, ContractId, Hash, LedgerEntryData,
+    LedgerKey, LedgerKeyAccount, LedgerKeyContractCode, LedgerKeyContractData, Limits, PublicKey,
+    ReadXdr, ScAddress, ScString, ScVal, Uint256, WriteXdr,
 };
 
 use crate::client::RpcClient;
@@ -24,6 +26,27 @@ pub struct SourceAccountContext {
     pub signer_count: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContractWasmResolutionStatus {
+    ResolvedWasm,
+    ResolvedStellarAsset,
+    NotFound,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContractWasmResolution {
+    pub contract_id: String,
+    pub status: ContractWasmResolutionStatus,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resolved_wasm_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub live_until_ledger_seq: Option<u32>,
+    pub resolved_at_ledger: u32,
+    pub instance_mutable_toctou: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RpcEnrichmentReport {
     pub rpc_url_sanitized: String,
@@ -34,6 +57,8 @@ pub struct RpcEnrichmentReport {
     pub ledger_sequence: u32,
     pub ledger_hash: String,
     pub cap85_resolutions: Vec<Cap85ResolutionResult>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub contract_wasm_resolutions: Vec<ContractWasmResolution>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source_account_context: Option<SourceAccountContext>,
 }
@@ -65,6 +90,7 @@ pub fn enrich_inspection(
     };
 
     let cap85_resolutions = resolve_cap85_executables(client, report, latest.sequence)?;
+    let contract_wasm_resolutions = resolve_contract_wasm_hashes(client, report, latest.sequence)?;
     let source_account_context = hydrate_set_options_account(client, report)?;
 
     Ok(RpcEnrichmentReport {
@@ -75,6 +101,7 @@ pub fn enrich_inspection(
         ledger_sequence: latest.sequence,
         ledger_hash: latest.id,
         cap85_resolutions,
+        contract_wasm_resolutions,
         source_account_context,
     })
 }
@@ -339,4 +366,196 @@ fn hydrate_set_options_account(
         high_threshold: t[3],
         signer_count: acc.signers.len(),
     }))
+}
+
+fn insert_if_contract_strkey(set: &mut BTreeSet<String>, id: &str) {
+    if matches!(Strkey::from_string(id), Ok(Strkey::Contract(_))) {
+        set.insert(id.to_string());
+    }
+}
+
+fn collect_auth_node_contracts(set: &mut BTreeSet<String>, node: &AuthInvocationNode) {
+    if let Some(cid) = &node.contract_id {
+        insert_if_contract_strkey(set, cid);
+    }
+    for sub in &node.sub_invocations {
+        collect_auth_node_contracts(set, sub);
+    }
+}
+
+fn collect_unique_contract_ids(report: &InspectionReport) -> BTreeSet<String> {
+    let mut contracts = BTreeSet::new();
+    if let Some(tx) = &report.observations.transaction {
+        for op in &tx.operations {
+            if let OperationDetail::InvokeHostFunction {
+                contract_id,
+                auth_entries,
+                ..
+            } = &op.detail
+            {
+                if let Some(cid) = contract_id {
+                    insert_if_contract_strkey(&mut contracts, cid);
+                }
+                for ae in auth_entries {
+                    collect_auth_node_contracts(&mut contracts, &ae.root_invocation);
+                }
+            }
+        }
+    }
+    if let Some(ae) = &report.observations.standalone_auth_entry {
+        collect_auth_node_contracts(&mut contracts, &ae.root_invocation);
+    }
+    for cap84 in &report.observations.cap84_addresses {
+        insert_if_contract_strkey(&mut contracts, &cap84.contract_id);
+    }
+    contracts
+}
+
+fn resolve_contract_wasm_hashes(
+    client: &RpcClient,
+    report: &InspectionReport,
+    latest_ledger: u32,
+) -> Result<Vec<ContractWasmResolution>, RpcError> {
+    let unique_contracts = collect_unique_contract_ids(report);
+    if unique_contracts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut ordered_requests: Vec<(String, String, ScAddress)> =
+        Vec::with_capacity(unique_contracts.len());
+    let mut keys: Vec<String> = Vec::with_capacity(unique_contracts.len());
+
+    for contract_id in &unique_contracts {
+        let Ok(Strkey::Contract(c)) = Strkey::from_string(contract_id) else {
+            continue;
+        };
+        let sc_addr = ScAddress::Contract(ContractId(Hash(c.0)));
+        let lk = LedgerKey::ContractData(LedgerKeyContractData {
+            contract: sc_addr.clone(),
+            key: ScVal::LedgerKeyContractInstance,
+            durability: ContractDataDurability::Persistent,
+        });
+        let lk_bytes = lk.to_xdr(Limits::none()).map_err(|e| RpcError::Protocol {
+            detail: format!("failed encoding ContractInstance LedgerKey: {e}"),
+        })?;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(lk_bytes);
+        ordered_requests.push((contract_id.clone(), b64.clone(), sc_addr));
+        keys.push(b64);
+    }
+
+    let entries = client.get_ledger_entries(&keys)?;
+    let mut entries_by_key: BTreeMap<String, _> = BTreeMap::new();
+    for entry in entries {
+        entries_by_key.insert(entry.key.clone(), entry);
+    }
+
+    let mut results = Vec::with_capacity(ordered_requests.len());
+    for (contract_id, b64_key, expected_addr) in ordered_requests {
+        let Some(entry) = entries_by_key.get(&b64_key) else {
+            results.push(ContractWasmResolution {
+                contract_id,
+                status: ContractWasmResolutionStatus::NotFound,
+                resolved_wasm_hash: None,
+                live_until_ledger_seq: None,
+                resolved_at_ledger: latest_ledger,
+                instance_mutable_toctou: true,
+            });
+            continue;
+        };
+
+        if entry
+            .live_until_ledger_seq
+            .is_some_and(|lu| lu < latest_ledger)
+        {
+            results.push(ContractWasmResolution {
+                contract_id,
+                status: ContractWasmResolutionStatus::NotFound,
+                resolved_wasm_hash: None,
+                live_until_ledger_seq: None,
+                resolved_at_ledger: latest_ledger,
+                instance_mutable_toctou: true,
+            });
+            continue;
+        }
+
+        let Ok(raw_data) = base64::engine::general_purpose::STANDARD.decode(&entry.xdr) else {
+            results.push(ContractWasmResolution {
+                contract_id,
+                status: ContractWasmResolutionStatus::Unresolved,
+                resolved_wasm_hash: None,
+                live_until_ledger_seq: entry.live_until_ledger_seq,
+                resolved_at_ledger: latest_ledger,
+                instance_mutable_toctou: true,
+            });
+            continue;
+        };
+
+        let Ok(LedgerEntryData::ContractData(cd)) =
+            LedgerEntryData::from_xdr(&raw_data, Limits::none())
+        else {
+            results.push(ContractWasmResolution {
+                contract_id,
+                status: ContractWasmResolutionStatus::Unresolved,
+                resolved_wasm_hash: None,
+                live_until_ledger_seq: entry.live_until_ledger_seq,
+                resolved_at_ledger: latest_ledger,
+                instance_mutable_toctou: true,
+            });
+            continue;
+        };
+
+        if cd.contract != expected_addr
+            || cd.key != ScVal::LedgerKeyContractInstance
+            || cd.durability != ContractDataDurability::Persistent
+        {
+            results.push(ContractWasmResolution {
+                contract_id,
+                status: ContractWasmResolutionStatus::Unresolved,
+                resolved_wasm_hash: None,
+                live_until_ledger_seq: entry.live_until_ledger_seq,
+                resolved_at_ledger: latest_ledger,
+                instance_mutable_toctou: true,
+            });
+            continue;
+        }
+
+        match cd.val {
+            ScVal::ContractInstance(inst) => match inst.executable {
+                ContractExecutable::Wasm(hash) => results.push(ContractWasmResolution {
+                    contract_id,
+                    status: ContractWasmResolutionStatus::ResolvedWasm,
+                    resolved_wasm_hash: Some(hex::encode(hash.0)),
+                    live_until_ledger_seq: entry.live_until_ledger_seq,
+                    resolved_at_ledger: latest_ledger,
+                    instance_mutable_toctou: true,
+                }),
+                ContractExecutable::StellarAsset => results.push(ContractWasmResolution {
+                    contract_id,
+                    status: ContractWasmResolutionStatus::ResolvedStellarAsset,
+                    resolved_wasm_hash: None,
+                    live_until_ledger_seq: entry.live_until_ledger_seq,
+                    resolved_at_ledger: latest_ledger,
+                    instance_mutable_toctou: true,
+                }),
+                ContractExecutable::ExternalRef(_) => results.push(ContractWasmResolution {
+                    contract_id,
+                    status: ContractWasmResolutionStatus::Unresolved,
+                    resolved_wasm_hash: None,
+                    live_until_ledger_seq: entry.live_until_ledger_seq,
+                    resolved_at_ledger: latest_ledger,
+                    instance_mutable_toctou: true,
+                }),
+            },
+            _ => results.push(ContractWasmResolution {
+                contract_id,
+                status: ContractWasmResolutionStatus::Unresolved,
+                resolved_wasm_hash: None,
+                live_until_ledger_seq: entry.live_until_ledger_seq,
+                resolved_at_ledger: latest_ledger,
+                instance_mutable_toctou: true,
+            }),
+        }
+    }
+
+    Ok(results)
 }

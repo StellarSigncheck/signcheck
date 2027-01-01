@@ -1,6 +1,6 @@
-# StellarSigncheck v0.3 Specification (Milestone 9B-1)
+# StellarSigncheck v0.3 Specification (Milestones 9B-1 and 9B-2)
 
-This specification defines the offline CLI extensions, SARIF 2.1.0 diff output, and additive Protocol 30 policy rules implemented in Milestone 9B-1. Opt-in contract-instance Wasm hash RPC resolution (Milestone 9B-2) follows in a separate pull request.
+This specification defines the offline CLI extensions, SARIF 2.1.0 diff output, additive Protocol 30 policy rules (Milestone 9B-1), and opt-in read-only Soroban RPC contract-instance Wasm hash resolution (Milestone 9B-2).
 
 ## 1. `policy validate` and `policy explain` CLI Contract
 
@@ -45,3 +45,21 @@ All three rule tables default to disabled when omitted, preserving 100% backward
 - `SC-CLASSIC-ISSUER-002`: `allow_clawback_claimable_balance` (`bool`, default `true`)
 - `SC-CLASSIC-ISSUER-003`: `allow_set_trust_line_flags` (`bool`, default `true`)
 - `SC-CLASSIC-ISSUER-004`: `forbid_enabling_revocable_or_clawback_flags` (`bool`, default `false`, checks `SetOptions.set_flags & (0x2 | 0x8)`)
+
+## 4. Opt-In Read-Only Contract-Instance Wasm Hash Resolution (Milestone 9B-2)
+
+### Read-Only RPC Query (`crates/signcheck-rpc`)
+- Strictly opt-in via `--rpc-url`; zero network calls occur offline.
+- Collects unique `C...` contract IDs from `InvokeHostFunction` (`InvokeContract` target, nested `SorobanAuthorizationEntry` `ContractFn` sub-invocations, standalone auth entries, and underlying CAP-84 `C...` contract IDs) in deterministic sorted order.
+- Queries `LedgerKey::ContractData` with `key = ScVal::LedgerKeyContractInstance` and `durability = ContractDataDurability::Persistent` using the read-only `getLedgerEntries` RPC method (chunked to `MAX_LEDGER_KEYS_PER_CALL = 25`).
+- Verifies returned XDR entry identity (`contract`, `key`, `durability`, and non-expired `liveUntilLedgerSeq`) and classifies each contract as `RESOLVED_WASM`, `RESOLVED_STELLAR_ASSET`, `NOT_FOUND`, or `UNRESOLVED`.
+- Exposes `contract_wasm_resolutions` on `rpc_enrichment` with explicit `instance_mutable_toctou: true` disclosure: on-chain contract instances can be upgraded between `resolved_at_ledger` and transaction execution.
+
+### `[rules.soroban_contract_wasm]`
+- Optional TOML v1 rule table (`enabled`, `severity`, `on_indeterminate`, `allow_stellar_asset_contract`, `allowed_wasm_hashes`, `blocked_wasm_hashes`).
+- Strict schema validation enforces 64-character lowercase hex Wasm hashes and rejects any overlap between `allowed_wasm_hashes` and `blocked_wasm_hashes`.
+- Rule IDs:
+  - `SC-SOROBAN-WASM-001`: Invoked contract resolves to a Wasm hash in `blocked_wasm_hashes`.
+  - `SC-SOROBAN-WASM-002`: Invoked contract resolves to a Wasm hash not in `allowed_wasm_hashes`.
+  - `SC-SOROBAN-WASM-003`: Invoked contract is a Stellar Asset Contract (SAC) when `allow_stellar_asset_contract = false`.
+  - `SC-SOROBAN-WASM-004`: Contract instance Wasm hash is unresolved or `--rpc-url` was not supplied (`indeterminate`, fail-closed under `on_indeterminate = "block"`).

@@ -101,7 +101,7 @@ require_time_bounds = true
     assert_eq!(sv["version"], SARIF_VERSION);
     let driver = &sv["runs"][0]["tool"]["driver"];
     assert_eq!(driver["name"], "stellar-signcheck");
-    assert_eq!(driver["rules"].as_array().unwrap().len(), 26);
+    assert_eq!(driver["rules"].as_array().unwrap().len(), 30);
 
     let results = sv["runs"][0]["results"].as_array().unwrap();
     assert_eq!(results.len(), 2);

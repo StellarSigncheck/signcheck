@@ -117,7 +117,7 @@ Compare two unsigned XDR payloads offline and gate on risk escalations (supports
   --format sarif
 ```
 
-Opt-in read-only Soroban RPC enrichment (for example, to resolve CAP-85 external executable Wasm hashes against a policy allowlist):
+Opt-in read-only Soroban RPC enrichment (for example, to resolve CAP-85 external executable Wasm hashes or invoked contract-instance Wasm hashes against a policy allowlist):
 
 ```bash
 ./target/release/stellar-signcheck check path/to/cap85_tx.xdr.b64 \

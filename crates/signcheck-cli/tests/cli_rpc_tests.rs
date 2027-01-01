@@ -367,3 +367,169 @@ blocked_wasm_hashes = ["{hash_hex}"]
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_check_with_optin_rpc_contract_wasm_allow_block_and_offline_fail_closed() {
+    let dir = std::env::temp_dir().join(format!("signcheck_cli_wasm_{}", std::process::id()));
+    let _ = fs::create_dir_all(&dir);
+
+    let contract_bytes = [0x55; 32];
+    let wasm_hash = [0xde; 32];
+    let wasm_hex = "de".repeat(32);
+
+    let env = TransactionEnvelope::Tx(TransactionV1Envelope {
+        tx: Transaction {
+            source_account: MuxedAccount::Ed25519(Uint256([1u8; 32])),
+            fee: 1000,
+            seq_num: SequenceNumber(1),
+            cond: Preconditions::None,
+            memo: Memo::None,
+            operations: vec![Operation {
+                source_account: None,
+                body: OperationBody::InvokeHostFunction(InvokeHostFunctionOp {
+                    host_function: HostFunction::InvokeContract(stellar_xdr::InvokeContractArgs {
+                        contract_address: ScAddress::Contract(stellar_xdr::ContractId(Hash(
+                            contract_bytes,
+                        ))),
+                        function_name: stellar_xdr::ScSymbol(b"swap".to_vec().try_into().unwrap()),
+                        args: VecM::default(),
+                    }),
+                    auth: VecM::default(),
+                }),
+            }]
+            .try_into()
+            .unwrap(),
+            ext: TransactionExt::V0,
+        },
+        signatures: VecM::default(),
+    });
+    let tx_path = dir.join("invoke.xdr");
+    fs::write(&tx_path, env.to_xdr(Limits::none()).unwrap()).unwrap();
+
+    let allow_pol = dir.join("allow_wasm.toml");
+    fs::write(
+        &allow_pol,
+        format!(
+            r#"
+schema_version = "1"
+expected_network = "testnet"
+[rules.soroban_contract_wasm]
+severity = "block"
+on_indeterminate = "block"
+allowed_wasm_hashes = ["{wasm_hex}"]
+"#
+        ),
+    )
+    .unwrap();
+
+    let deny_pol = dir.join("deny_wasm.toml");
+    fs::write(
+        &deny_pol,
+        format!(
+            r#"
+schema_version = "1"
+expected_network = "testnet"
+[rules.soroban_contract_wasm]
+severity = "block"
+on_indeterminate = "block"
+blocked_wasm_hashes = ["{wasm_hex}"]
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Offline without --rpc-url -> exit 2 (BLOCK, SC-SOROBAN-WASM-004 INDETERMINATE)
+    let out_off = Command::new(bin())
+        .args([
+            "check",
+            tx_path.to_str().unwrap(),
+            "--policy",
+            allow_pol.to_str().unwrap(),
+            "--network",
+            "testnet",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_off.status.code(), Some(2));
+    let v_off: Value = serde_json::from_slice(&out_off.stdout).unwrap();
+    assert_eq!(v_off["findings"][0]["rule_id"], "SC-SOROBAN-WASM-004");
+
+    // Build mock ContractInstance ledger entry
+    let sc_addr = ScAddress::Contract(stellar_xdr::ContractId(Hash(contract_bytes)));
+    let lk = LedgerKey::ContractData(LedgerKeyContractData {
+        contract: sc_addr.clone(),
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+    });
+    let ld = LedgerEntryData::ContractData(ContractDataEntry {
+        ext: ExtensionPoint::V0,
+        contract: sc_addr,
+        key: ScVal::LedgerKeyContractInstance,
+        durability: ContractDataDurability::Persistent,
+        val: ScVal::ContractInstance(stellar_xdr::ScContractInstance {
+            executable: ContractExecutable::Wasm(Hash(wasm_hash)),
+            storage: None,
+        }),
+    });
+    let mut entries = HashMap::new();
+    entries.insert(
+        base64::engine::general_purpose::STANDARD.encode(lk.to_xdr(Limits::none()).unwrap()),
+        (
+            base64::engine::general_purpose::STANDARD.encode(ld.to_xdr(Limits::none()).unwrap()),
+            Some(9999),
+        ),
+    );
+
+    let url = spawn_mock_rpc(entries, 12);
+
+    // 2. Online allowlisted -> exit 0 (PASS), human output includes TOCTOU disclosure
+    let out_pass = Command::new(bin())
+        .args([
+            "check",
+            tx_path.to_str().unwrap(),
+            "--policy",
+            allow_pol.to_str().unwrap(),
+            "--network",
+            "testnet",
+            "--rpc-url",
+            &url,
+            "--allow-insecure-http",
+            "--format",
+            "human",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_pass.status.code(), Some(0));
+    let human = String::from_utf8_lossy(&out_pass.stdout);
+    assert!(human.contains("RESOLVED_WASM"));
+    assert!(human.contains("TOCTOU"));
+
+    // 3. Online denylisted -> exit 2 (BLOCK, SC-SOROBAN-WASM-001)
+    let out_deny = Command::new(bin())
+        .args([
+            "check",
+            tx_path.to_str().unwrap(),
+            "--policy",
+            deny_pol.to_str().unwrap(),
+            "--network",
+            "testnet",
+            "--rpc-url",
+            &url,
+            "--allow-insecure-http",
+            "--format",
+            "json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(out_deny.status.code(), Some(2));
+    let v_deny: Value = serde_json::from_slice(&out_deny.stdout).unwrap();
+    assert_eq!(v_deny["findings"][0]["rule_id"], "SC-SOROBAN-WASM-001");
+    assert_eq!(
+        v_deny["rpc_enrichment"]["contract_wasm_resolutions"][0]["status"],
+        "RESOLVED_WASM"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
