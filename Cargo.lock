@@ -838,7 +838,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "signcheck-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "clap",
@@ -854,7 +854,7 @@ dependencies = [
 
 [[package]]
 name = "signcheck-policy"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hex",
  "proptest",
@@ -870,7 +870,7 @@ dependencies = [
 
 [[package]]
 name = "signcheck-report"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -882,7 +882,7 @@ dependencies = [
 
 [[package]]
 name = "signcheck-rpc"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hex",
@@ -899,7 +899,7 @@ dependencies = [
 
 [[package]]
 name = "signcheck-xdr"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "hex",
