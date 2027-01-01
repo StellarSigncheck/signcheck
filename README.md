@@ -77,15 +77,11 @@ Unresolved   : 1
 Note         : Soroban authorization trees record authorized intent only and are not complete execution traces.
 ```
 
-Validate a TOML v1 policy file:
+Validate or explain a TOML v1 policy file:
 
 ```bash
-./target/release/stellar-signcheck policy validate fuzz/corpus/fuzz_policy_toml/seed_valid.toml
-# Policy valid : true
-# Schema       : 1
-# SHA-256      : 613f0f4656af4e326a079d93ee703208e1832fb751bdb1f0c67d164f6758e1f9
-# Network pin  : cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472
-# Rules        : 3 configured
+./target/release/stellar-signcheck policy validate --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml
+./target/release/stellar-signcheck policy explain --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml --format json
 ```
 
 Gate an XDR payload against a policy (Level B, network-aware):
@@ -111,14 +107,14 @@ Tx hash      : 3a4cb4668184e250946e1fab5f75afe4e9dacc1b44a460a646ee39640ecd3bd9
 
 To emit SARIF 2.1.0 for CI code scanning, pass `--format sarif --out report.sarif`.
 
-Compare two unsigned XDR payloads offline and gate on risk escalations:
+Compare two unsigned XDR payloads offline and gate on risk escalations (supports `--format human|json|sarif`):
 
 ```bash
 ./target/release/stellar-signcheck diff baseline.xdr.b64 candidate.xdr.b64 \
   --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml \
   --network testnet \
   --fail-on-escalation \
-  --format human
+  --format sarif
 ```
 
 Opt-in read-only Soroban RPC enrichment (for example, to resolve CAP-85 external executable Wasm hashes against a policy allowlist):
