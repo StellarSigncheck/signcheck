@@ -1629,12 +1629,13 @@ pub fn evaluate(
                 }
             }
 
+            let indet = cfg.effective_indeterminate_action();
             if f_blocked {
                 rule_results.push(RuleResult {
                     rule_id: "SC-SOROBAN-WASM-001".to_string(),
                     severity: cfg.severity,
                     status: RuleStatus::Fail,
-                    on_indeterminate: cfg.on_indeterminate,
+                    on_indeterminate: indet,
                 });
             }
             if f_not_allowed {
@@ -1642,7 +1643,7 @@ pub fn evaluate(
                     rule_id: "SC-SOROBAN-WASM-002".to_string(),
                     severity: cfg.severity,
                     status: RuleStatus::Fail,
-                    on_indeterminate: cfg.on_indeterminate,
+                    on_indeterminate: indet,
                 });
             }
             if f_sac_disallowed {
@@ -1650,7 +1651,7 @@ pub fn evaluate(
                     rule_id: "SC-SOROBAN-WASM-003".to_string(),
                     severity: cfg.severity,
                     status: RuleStatus::Fail,
-                    on_indeterminate: cfg.on_indeterminate,
+                    on_indeterminate: indet,
                 });
             }
             if f_indeterminate {
@@ -1658,7 +1659,7 @@ pub fn evaluate(
                     rule_id: "SC-SOROBAN-WASM-004".to_string(),
                     severity: cfg.severity,
                     status: RuleStatus::Indeterminate,
-                    on_indeterminate: cfg.on_indeterminate,
+                    on_indeterminate: indet,
                 });
             }
             if !f_blocked && !f_not_allowed && !f_sac_disallowed && !f_indeterminate {
@@ -1666,7 +1667,7 @@ pub fn evaluate(
                     rule_id: "SC-SOROBAN-WASM-001".to_string(),
                     severity: cfg.severity,
                     status: RuleStatus::Pass,
-                    on_indeterminate: cfg.on_indeterminate,
+                    on_indeterminate: indet,
                 });
             }
         }

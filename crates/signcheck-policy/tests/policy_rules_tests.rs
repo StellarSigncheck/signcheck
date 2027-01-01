@@ -1252,7 +1252,7 @@ forbid_enabling_revocable_or_clawback_flags = true
 
 #[test]
 fn soroban_contract_wasm_rule_allowlist_denylist_sac_and_indeterminate() {
-    use signcheck_policy::{ContractWasmInfo, ContractWasmStatus};
+    use signcheck_policy::{ContractWasmInfo, ContractWasmStatus, IndeterminateAction};
 
     let net = NetworkContext::resolve(Some(NetworkAlias::Testnet), None).unwrap();
     let cid_bytes = [0x33; 32];
@@ -1406,4 +1406,51 @@ blocked_wasm_hashes = ["{bad_hash}"]
         .findings
         .iter()
         .any(|f| f.rule_id == "SC-SOROBAN-WASM-003" && f.status == RuleStatus::Fail));
+
+    // 7. Default on_indeterminate derives from severity when omitted:
+    //    severity = "warn" -> IndeterminateAction::Warn (Pass unless --fail-on-warn)
+    //    severity = "block" -> IndeterminateAction::Block (Block offline)
+    let warn_default_policy = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_contract_wasm]
+severity = "warn"
+allowed_wasm_hashes = ["{good_hash}"]
+"#
+    ))
+    .unwrap();
+    let eval_warn_off = evaluate(&warn_default_policy, &insp, EvalOptions::default()).unwrap();
+    assert_eq!(eval_warn_off.verdict, Verdict::Pass);
+    assert!(eval_warn_off.rule_results.iter().any(|r| {
+        r.rule_id == "SC-SOROBAN-WASM-004"
+            && r.status == RuleStatus::Indeterminate
+            && r.on_indeterminate == IndeterminateAction::Warn
+    }));
+    let eval_warn_strict = evaluate(
+        &warn_default_policy,
+        &insp,
+        EvalOptions {
+            fail_on_warn: true,
+            ..EvalOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(eval_warn_strict.verdict, Verdict::Block);
+
+    let block_default_policy = Policy::from_toml_str(&format!(
+        r#"
+schema_version = "1"
+[rules.soroban_contract_wasm]
+severity = "block"
+allowed_wasm_hashes = ["{good_hash}"]
+"#
+    ))
+    .unwrap();
+    let eval_block_off = evaluate(&block_default_policy, &insp, EvalOptions::default()).unwrap();
+    assert_eq!(eval_block_off.verdict, Verdict::Block);
+    assert!(eval_block_off.rule_results.iter().any(|r| {
+        r.rule_id == "SC-SOROBAN-WASM-004"
+            && r.status == RuleStatus::Indeterminate
+            && r.on_indeterminate == IndeterminateAction::Block
+    }));
 }

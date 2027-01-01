@@ -147,10 +147,6 @@ pub struct RulesConfig {
     pub soroban_contract_wasm: Option<SorobanContractWasmRuleConfig>,
 }
 
-fn default_indeterminate_block() -> IndeterminateAction {
-    IndeterminateAction::Block
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SorobanContractWasmRuleConfig {
@@ -158,14 +154,23 @@ pub struct SorobanContractWasmRuleConfig {
     pub enabled: bool,
     #[serde(default = "default_block_severity")]
     pub severity: Severity,
-    #[serde(default = "default_indeterminate_block")]
-    pub on_indeterminate: IndeterminateAction,
+    #[serde(default)]
+    pub on_indeterminate: Option<IndeterminateAction>,
     #[serde(default = "default_true")]
     pub allow_stellar_asset_contract: bool,
     #[serde(default)]
     pub allowed_wasm_hashes: Vec<String>,
     #[serde(default)]
     pub blocked_wasm_hashes: Vec<String>,
+}
+
+impl SorobanContractWasmRuleConfig {
+    pub fn effective_indeterminate_action(&self) -> IndeterminateAction {
+        self.on_indeterminate.unwrap_or(match self.severity {
+            Severity::Block => IndeterminateAction::Block,
+            Severity::Warn | Severity::Info => IndeterminateAction::Warn,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
