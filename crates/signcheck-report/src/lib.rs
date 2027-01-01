@@ -351,6 +351,17 @@ pub fn render_human(report: &Report) -> String {
                 );
             }
         }
+        if let Some(wasm_res) = rpc["contract_wasm_resolutions"].as_array() {
+            for r in wasm_res {
+                let status = r["status"].as_str().unwrap_or("UNKNOWN");
+                let cid = r["contract_id"].as_str().unwrap_or("-");
+                let hash = r["resolved_wasm_hash"].as_str().unwrap_or("none");
+                let _ = writeln!(
+                    out,
+                    "  Contract   : status={status} contract={cid} wasm_hash={hash} (mutable contract instance; TOCTOU boundary at ledger {ledger})"
+                );
+            }
+        }
         if let Some(acc) = rpc["source_account_context"].as_object() {
             let _ = writeln!(
                 out,
@@ -561,6 +572,31 @@ const SARIF_RULES: &[SarifRuleDef] = &[
         name: "ClassicIssuerAccountFlags",
         short_description: "SetOptions enables AUTH_REVOCABLE or AUTH_CLAWBACK_ENABLED flag",
         default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-WASM-001",
+        name: "SorobanContractWasmBlocked",
+        short_description: "Invoked contract resolves to a blocked Wasm hash via read-only RPC",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-WASM-002",
+        name: "SorobanContractWasmNotAllowed",
+        short_description: "Invoked contract Wasm hash is not in allowed_wasm_hashes",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-WASM-003",
+        name: "SorobanContractStellarAssetDisallowed",
+        short_description: "Invoked Stellar Asset Contract (SAC) is disallowed by policy",
+        default_level: "error",
+    },
+    SarifRuleDef {
+        id: "SC-SOROBAN-WASM-004",
+        name: "SorobanContractWasmUnresolved",
+        short_description:
+            "Invoked contract instance Wasm hash could not be resolved (requires opt-in --rpc-url)",
+        default_level: "warning",
     },
 ];
 

@@ -142,6 +142,30 @@ pub struct RulesConfig {
     /// SC-CLASSIC-ISSUER-001..004: Classic issuer clawback and trustline/account flag controls.
     #[serde(default)]
     pub classic_issuer_controls: Option<ClassicIssuerControlsRuleConfig>,
+    /// SC-SOROBAN-WASM-001..004: Opt-in RPC contract-instance Wasm hash allowlist/denylist.
+    #[serde(default)]
+    pub soroban_contract_wasm: Option<SorobanContractWasmRuleConfig>,
+}
+
+fn default_indeterminate_block() -> IndeterminateAction {
+    IndeterminateAction::Block
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SorobanContractWasmRuleConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default = "default_block_severity")]
+    pub severity: Severity,
+    #[serde(default = "default_indeterminate_block")]
+    pub on_indeterminate: IndeterminateAction,
+    #[serde(default = "default_true")]
+    pub allow_stellar_asset_contract: bool,
+    #[serde(default)]
+    pub allowed_wasm_hashes: Vec<String>,
+    #[serde(default)]
+    pub blocked_wasm_hashes: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -617,6 +641,25 @@ fn validate_rules(rules: &RulesConfig) -> Result<(), PolicyError> {
         }
     }
 
+    if let Some(wasm) = &rules.soroban_contract_wasm {
+        for h in &wasm.allowed_wasm_hashes {
+            validate_wasm_hash_hex("rules.soroban_contract_wasm.allowed_wasm_hashes", h)?;
+        }
+        for h in &wasm.blocked_wasm_hashes {
+            validate_wasm_hash_hex("rules.soroban_contract_wasm.blocked_wasm_hashes", h)?;
+        }
+        for h in &wasm.allowed_wasm_hashes {
+            if wasm.blocked_wasm_hashes.iter().any(|b| b == h) {
+                return Err(PolicyError::InvalidValue {
+                    field: "rules.soroban_contract_wasm".to_string(),
+                    detail: format!(
+                        "Wasm hash '{h}' cannot appear in both allowed_wasm_hashes and blocked_wasm_hashes"
+                    ),
+                });
+            }
+        }
+    }
+
     Ok(())
 }
 
@@ -905,6 +948,20 @@ impl Policy {
                 ),
             }),
             _ => disabled_rules.push("classic_issuer_controls".to_string()),
+        }
+
+        match &r.soroban_contract_wasm {
+            Some(cfg) if cfg.enabled => enabled_rules.push(PolicyRuleExplanation {
+                rule_key: "soroban_contract_wasm".to_string(),
+                severity: cfg.severity,
+                summary: format!(
+                    "allow_sac={}, allowed_hashes={}, blocked_hashes={}",
+                    cfg.allow_stellar_asset_contract,
+                    cfg.allowed_wasm_hashes.len(),
+                    cfg.blocked_wasm_hashes.len()
+                ),
+            }),
+            _ => disabled_rules.push("soroban_contract_wasm".to_string()),
         }
 
         PolicyExplanation {

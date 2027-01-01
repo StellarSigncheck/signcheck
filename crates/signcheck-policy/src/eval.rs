@@ -46,6 +46,23 @@ pub struct Cap85ResolutionResult {
     pub external_ref_mutable: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum ContractWasmStatus {
+    ResolvedWasm,
+    ResolvedStellarAsset,
+    NotFound,
+    Unresolved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ContractWasmInfo {
+    pub contract_id: String,
+    pub status: ContractWasmStatus,
+    pub resolved_wasm_hash: Option<String>,
+    pub resolved_at_ledger: u32,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct EvalOptions {
     pub fail_on_warn: bool,
@@ -53,6 +70,8 @@ pub struct EvalOptions {
     pub reference_ledger: Option<u32>,
     /// Optional read-only RPC CAP-85 external executable resolution results.
     pub cap85_resolutions: Vec<Cap85ResolutionResult>,
+    /// Optional read-only RPC contract-instance Wasm hash resolution results.
+    pub contract_wasm_resolutions: Vec<ContractWasmInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -1422,6 +1441,232 @@ pub fn evaluate(
                         RuleStatus::Pass
                     },
                     on_indeterminate: indet,
+                });
+            }
+        }
+    }
+
+    // SC-SOROBAN-WASM-001..004: Opt-in RPC contract-instance Wasm hash policy
+    if let Some(cfg) = &policy.rules.soroban_contract_wasm {
+        if cfg.enabled {
+            let mut targets: Vec<(String, String)> = Vec::new();
+            if let Some(tx) = &report.observations.transaction {
+                for op in &tx.operations {
+                    if let OperationDetail::InvokeHostFunction {
+                        contract_id,
+                        auth_entries,
+                        ..
+                    } = &op.detail
+                    {
+                        if let Some(cid) = contract_id {
+                            if cid.starts_with('C') {
+                                targets.push((op.xdr_path.clone(), cid.clone()));
+                            }
+                        }
+                        for ae in auth_entries {
+                            let mut auth_targets = Vec::new();
+                            collect_invocation_targets(&ae.root_invocation, &mut auth_targets);
+                            for (p, cid, _) in auth_targets {
+                                if cid.starts_with('C') {
+                                    targets.push((p, cid));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(ae) = &report.observations.standalone_auth_entry {
+                let mut auth_targets = Vec::new();
+                collect_invocation_targets(&ae.root_invocation, &mut auth_targets);
+                for (p, cid, _) in auth_targets {
+                    if cid.starts_with('C') {
+                        targets.push((p, cid));
+                    }
+                }
+            }
+            for cap84 in &report.observations.cap84_addresses {
+                if cap84.contract_id.starts_with('C') {
+                    targets.push((cap84.xdr_path.clone(), cap84.contract_id.clone()));
+                }
+            }
+
+            let mut by_contract: std::collections::BTreeMap<&str, &ContractWasmInfo> =
+                std::collections::BTreeMap::new();
+            for info in &options.contract_wasm_resolutions {
+                by_contract.insert(info.contract_id.as_str(), info);
+            }
+
+            let mut f_blocked = false;
+            let mut f_not_allowed = false;
+            let mut f_sac_disallowed = false;
+            let mut f_indeterminate = false;
+
+            for (xdr_path, cid) in targets {
+                match by_contract.get(cid.as_str()) {
+                    Some(info) => match info.status {
+                        ContractWasmStatus::ResolvedWasm => {
+                            if let Some(hash) = &info.resolved_wasm_hash {
+                                if cfg.blocked_wasm_hashes.iter().any(|b| b == hash) {
+                                    f_blocked = true;
+                                    findings.push(Finding {
+                                        rule_id: "SC-SOROBAN-WASM-001".to_string(),
+                                        severity: cfg.severity,
+                                        status: RuleStatus::Fail,
+                                        message: format!(
+                                            "Contract {cid} resolves to blocked Wasm hash {hash} at ledger {} (mutable contract instance; TOCTOU boundary)",
+                                            info.resolved_at_ledger
+                                        ),
+                                        xdr_path,
+                                        actual_value: Some(hash.clone()),
+                                        expected_value: Some("not in blocked_wasm_hashes".to_string()),
+                                        evidence_class: EvidenceClass::Inferred,
+                                        unresolved_reason: None,
+                                    });
+                                } else if !cfg.allowed_wasm_hashes.is_empty()
+                                    && !cfg.allowed_wasm_hashes.iter().any(|a| a == hash)
+                                {
+                                    f_not_allowed = true;
+                                    findings.push(Finding {
+                                        rule_id: "SC-SOROBAN-WASM-002".to_string(),
+                                        severity: cfg.severity,
+                                        status: RuleStatus::Fail,
+                                        message: format!(
+                                            "Contract {cid} resolves to Wasm hash {hash} not in allowed_wasm_hashes at ledger {} (mutable contract instance; TOCTOU boundary)",
+                                            info.resolved_at_ledger
+                                        ),
+                                        xdr_path,
+                                        actual_value: Some(hash.clone()),
+                                        expected_value: Some("in allowed_wasm_hashes".to_string()),
+                                        evidence_class: EvidenceClass::Inferred,
+                                        unresolved_reason: None,
+                                    });
+                                }
+                            } else {
+                                f_indeterminate = true;
+                                let reason = format!(
+                                    "Contract {cid} Wasm hash missing from RPC resolution result"
+                                );
+                                findings.push(Finding {
+                                    rule_id: "SC-SOROBAN-WASM-004".to_string(),
+                                    severity: cfg.severity,
+                                    status: RuleStatus::Indeterminate,
+                                    message: reason.clone(),
+                                    xdr_path,
+                                    actual_value: Some(cid),
+                                    expected_value: Some("resolved contract Wasm hash".to_string()),
+                                    evidence_class: EvidenceClass::Unknown,
+                                    unresolved_reason: Some(reason),
+                                });
+                            }
+                        }
+                        ContractWasmStatus::ResolvedStellarAsset => {
+                            if !cfg.allow_stellar_asset_contract {
+                                f_sac_disallowed = true;
+                                findings.push(Finding {
+                                    rule_id: "SC-SOROBAN-WASM-003".to_string(),
+                                    severity: cfg.severity,
+                                    status: RuleStatus::Fail,
+                                    message: format!(
+                                        "Contract {cid} is a Stellar Asset Contract (SAC), disallowed by policy at ledger {}",
+                                        info.resolved_at_ledger
+                                    ),
+                                    xdr_path,
+                                    actual_value: Some("StellarAsset".to_string()),
+                                    expected_value: Some("Wasm contract executable".to_string()),
+                                    evidence_class: EvidenceClass::Inferred,
+                                    unresolved_reason: None,
+                                });
+                            }
+                        }
+                        ContractWasmStatus::NotFound | ContractWasmStatus::Unresolved => {
+                            f_indeterminate = true;
+                            let reason = format!(
+                                "Contract {cid} instance Wasm hash could not be resolved via RPC ({:?})",
+                                info.status
+                            );
+                            findings.push(Finding {
+                                rule_id: "SC-SOROBAN-WASM-004".to_string(),
+                                severity: cfg.severity,
+                                status: RuleStatus::Indeterminate,
+                                message: reason.clone(),
+                                xdr_path: xdr_path.clone(),
+                                actual_value: Some(cid),
+                                expected_value: Some("resolved contract Wasm hash".to_string()),
+                                evidence_class: EvidenceClass::Unknown,
+                                unresolved_reason: Some(reason.clone()),
+                            });
+                            unresolved_items.push(UnresolvedItem {
+                                kind: "soroban_contract_wasm".to_string(),
+                                xdr_path,
+                                reason,
+                                evidence_class: EvidenceClass::Unknown,
+                            });
+                        }
+                    },
+                    None => {
+                        f_indeterminate = true;
+                        let reason = format!(
+                            "Contract {cid} instance Wasm hash requires opt-in --rpc-url enrichment"
+                        );
+                        findings.push(Finding {
+                            rule_id: "SC-SOROBAN-WASM-004".to_string(),
+                            severity: cfg.severity,
+                            status: RuleStatus::Indeterminate,
+                            message: reason.clone(),
+                            xdr_path: xdr_path.clone(),
+                            actual_value: Some(cid),
+                            expected_value: Some("resolved contract Wasm hash".to_string()),
+                            evidence_class: EvidenceClass::Unknown,
+                            unresolved_reason: Some(reason.clone()),
+                        });
+                        unresolved_items.push(UnresolvedItem {
+                            kind: "soroban_contract_wasm".to_string(),
+                            xdr_path,
+                            reason,
+                            evidence_class: EvidenceClass::Unknown,
+                        });
+                    }
+                }
+            }
+
+            if f_blocked {
+                rule_results.push(RuleResult {
+                    rule_id: "SC-SOROBAN-WASM-001".to_string(),
+                    severity: cfg.severity,
+                    status: RuleStatus::Fail,
+                    on_indeterminate: cfg.on_indeterminate,
+                });
+            }
+            if f_not_allowed {
+                rule_results.push(RuleResult {
+                    rule_id: "SC-SOROBAN-WASM-002".to_string(),
+                    severity: cfg.severity,
+                    status: RuleStatus::Fail,
+                    on_indeterminate: cfg.on_indeterminate,
+                });
+            }
+            if f_sac_disallowed {
+                rule_results.push(RuleResult {
+                    rule_id: "SC-SOROBAN-WASM-003".to_string(),
+                    severity: cfg.severity,
+                    status: RuleStatus::Fail,
+                    on_indeterminate: cfg.on_indeterminate,
+                });
+            }
+            if f_indeterminate {
+                rule_results.push(RuleResult {
+                    rule_id: "SC-SOROBAN-WASM-004".to_string(),
+                    severity: cfg.severity,
+                    status: RuleStatus::Indeterminate,
+                    on_indeterminate: cfg.on_indeterminate,
+                });
+            }
+            if !f_blocked && !f_not_allowed && !f_sac_disallowed && !f_indeterminate {
+                rule_results.push(RuleResult {
+                    rule_id: "SC-SOROBAN-WASM-001".to_string(),
+                    severity: cfg.severity,
+                    status: RuleStatus::Pass,
+                    on_indeterminate: cfg.on_indeterminate,
                 });
             }
         }
