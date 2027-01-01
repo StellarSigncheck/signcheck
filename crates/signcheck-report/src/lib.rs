@@ -534,8 +534,7 @@ const SARIF_RULES: &[SarifRuleDef] = &[
     SarifRuleDef {
         id: "SC-SOROBAN-TTL-003",
         name: "SorobanExtendFootprintTtlBound",
-        short_description:
-            "Soroban ExtendFootprintTtl extend_to exceeds policy bound or lacks reference ledger",
+        short_description: "Soroban ExtendFootprintTtl extend_to exceeds policy maximum ledgers",
         default_level: "error",
     },
     SarifRuleDef {

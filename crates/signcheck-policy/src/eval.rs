@@ -1111,13 +1111,6 @@ pub fn evaluate(
         }
     }
 
-    // Deterministic sorting: (rule_id, xdr_path, severity)
-    findings.sort_by(|a, b| {
-        a.rule_id
-            .cmp(&b.rule_id)
-            .then_with(|| a.xdr_path.cmp(&b.xdr_path))
-            .then_with(|| a.severity.cmp(&b.severity))
-    });
     // SC-SOROBAN-RES-001..004: Soroban transaction resource ceilings
     if let Some(cfg) = &rules.soroban_resources {
         if cfg.enabled {
@@ -1271,51 +1264,21 @@ pub fn evaluate(
                                 });
                             }
                             if let Some(max_ahead) = cfg.max_extend_to_ledgers_ahead {
-                                match options.reference_ledger {
-                                    Some(ref_ledger) => {
-                                        let max_allowed = ref_ledger.saturating_add(max_ahead);
-                                        if *extend_to > max_allowed {
-                                            ttl_status = RuleStatus::Fail;
-                                            findings.push(Finding {
-                                                rule_id: "SC-SOROBAN-TTL-003".to_string(),
-                                                severity: cfg.severity,
-                                                status: RuleStatus::Fail,
-                                                message: format!(
-                                                    "ExtendFootprintTtl extend_to ({extend_to}) exceeds reference_ledger ({ref_ledger}) + {max_ahead}"
-                                                ),
-                                                xdr_path: format!("{}.extend_to", op.xdr_path),
-                                                actual_value: Some(extend_to.to_string()),
-                                                expected_value: Some(format!("<= {max_allowed}")),
-                                                evidence_class: EvidenceClass::DecodedXdr,
-                                                unresolved_reason: None,
-                                            });
-                                        }
-                                    }
-                                    None => {
-                                        if ttl_status != RuleStatus::Fail {
-                                            ttl_status = RuleStatus::Indeterminate;
-                                        }
-                                        let reason = "ExtendFootprintTtl max_extend_to_ledgers_ahead requires operator-supplied reference_ledger offline".to_string();
-                                        findings.push(Finding {
-                                            rule_id: "SC-SOROBAN-TTL-003".to_string(),
-                                            severity: cfg.severity,
-                                            status: RuleStatus::Indeterminate,
-                                            message: reason.clone(),
-                                            xdr_path: format!("{}.extend_to", op.xdr_path),
-                                            actual_value: Some(extend_to.to_string()),
-                                            expected_value: Some(format!(
-                                                "<= reference_ledger + {max_ahead}"
-                                            )),
-                                            evidence_class: EvidenceClass::Unknown,
-                                            unresolved_reason: Some(reason.clone()),
-                                        });
-                                        unresolved_items.push(UnresolvedItem {
-                                            kind: "soroban_extend_ttl_relative_bound".to_string(),
-                                            xdr_path: format!("{}.extend_to", op.xdr_path),
-                                            reason,
-                                            evidence_class: EvidenceClass::Unknown,
-                                        });
-                                    }
+                                if *extend_to > max_ahead {
+                                    ttl_status = RuleStatus::Fail;
+                                    findings.push(Finding {
+                                        rule_id: "SC-SOROBAN-TTL-003".to_string(),
+                                        severity: cfg.severity,
+                                        status: RuleStatus::Fail,
+                                        message: format!(
+                                            "ExtendFootprintTtl extend_to ({extend_to}) exceeds policy maximum {max_ahead} ledgers"
+                                        ),
+                                        xdr_path: format!("{}.extend_to", op.xdr_path),
+                                        actual_value: Some(extend_to.to_string()),
+                                        expected_value: Some(format!("<= {max_ahead}")),
+                                        evidence_class: EvidenceClass::DecodedXdr,
+                                        unresolved_reason: None,
+                                    });
                                 }
                             }
                         }
@@ -1464,6 +1427,13 @@ pub fn evaluate(
         }
     }
 
+    // Deterministic sorting: (rule_id, xdr_path, severity)
+    findings.sort_by(|a, b| {
+        a.rule_id
+            .cmp(&b.rule_id)
+            .then_with(|| a.xdr_path.cmp(&b.xdr_path))
+            .then_with(|| a.severity.cmp(&b.severity))
+    });
     rule_results.sort_by(|a, b| a.rule_id.cmp(&b.rule_id));
 
     let verdict = compute_verdict(&rule_results, options.fail_on_warn);

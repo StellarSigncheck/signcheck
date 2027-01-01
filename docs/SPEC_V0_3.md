@@ -38,7 +38,7 @@ All three rule tables default to disabled when omitted, preserving 100% backward
 ### `[rules.soroban_state_lifecycle]`
 - `SC-SOROBAN-TTL-001`: `allow_restore_footprint` (`bool`, default `true`)
 - `SC-SOROBAN-TTL-002`: `allow_extend_ttl` (`bool`, default `true`)
-- `SC-SOROBAN-TTL-003`: `max_extend_to_ledgers_ahead` (`u32`, evaluated against `--reference-ledger`; fails closed as `indeterminate` when `--reference-ledger` is omitted)
+- `SC-SOROBAN-TTL-003`: `max_extend_to_ledgers_ahead` (`u32`, evaluated directly offline against `ExtendFootprintTtlOp.extend_to`, which is a relative ledger count in Soroban XDR; no `--reference-ledger` required)
 
 ### `[rules.classic_issuer_controls]`
 - `SC-CLASSIC-ISSUER-001`: `allow_clawback` (`bool`, default `true`)
