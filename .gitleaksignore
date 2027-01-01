@@ -1,0 +1,2 @@
+# False positive: Rust struct field `rule_key: "cap85_external_executables".to_string()` matched generic-api-key
+b926a8014fdc1981551387de1040c2b05a10bd1c:crates/signcheck-policy/src/schema.rs:generic-api-key:752
