@@ -75,7 +75,7 @@ require_time_bounds = true
     let h1 = render_human(&rep1);
     let h2 = render_human(&rep2);
     assert_eq!(h1, h2);
-    assert!(!h1.contains('—'));
+    assert!(!h1.contains('\u{2014}'));
 
     let s1 = render_sarif(&rep1, "tx.xdr").unwrap();
     let s2 = render_sarif(&rep2, "tx.xdr").unwrap();
