@@ -209,3 +209,50 @@ RPC Enrichment (Read-Only):
   Contract   : status=NOT_FOUND contract=CAIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRCEIRDB3V wasm_hash=none (mutable contract instance; TOCTOU boundary at ledger 6565746)
 Note         : Soroban authorization trees record authorized intent only and are not complete execution traces.
 ```
+
+## 6. Deterministic Policy Diagnostics (`policy validate` and `policy explain`, `exit 0`)
+
+From the repository root, `policy validate` verifies strict TOML v1 schema conformance (`deny_unknown_fields`, StrKey syntax, Wasm hash format, and network pin derivation) and prints the policy SHA-256 digest, while `policy explain` emits a deterministic summary of every enabled and disabled rule:
+
+```bash
+./target/release/stellar-signcheck policy validate \
+  --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml \
+  --format json
+echo "exit=$?"
+```
+
+Observed output (`exit 0`):
+
+```json
+{
+  "configured_rule_count": 3,
+  "expected_network": "testnet",
+  "expected_network_id": "cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472",
+  "policy_sha256": "613f0f4656af4e326a079d93ee703208e1832fb751bdb1f0c67d164f6758e1f9",
+  "schema_version": "1",
+  "valid": true
+}
+```
+
+```bash
+./target/release/stellar-signcheck policy explain \
+  --policy fuzz/corpus/fuzz_policy_toml/seed_valid.toml \
+  --format human
+echo "exit=$?"
+```
+
+Observed output (`exit 0`):
+
+```text
+StellarSigncheck Policy Explanation
+Name         : unnamed
+Schema       : 1
+SHA-256      : 613f0f4656af4e326a079d93ee703208e1832fb751bdb1f0c67d164f6758e1f9
+Network pin  : cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472
+Enabled      : 3 rules
+  - expected_network [Block] alias=testnet, network_id=cee0302d59844d32bdca915c8203dd44b33fbb7edc19051ea37abedf28ecd472
+  - classic_account_merge [Block] disallow AccountMerge
+  - classic_max_fee [Block] max_fee_stroops=10000
+Disabled     : 16 rules
+  classic_set_options_signers, classic_set_options_flags, classic_change_trust, classic_clawback, classic_time_bounds, soroban_sub_invocations, soroban_contracts, soroban_auth_expiration, soroban_deployments, soroban_footprint_writes, cap84_muxed_contracts, cap85_external_executables, soroban_resources, soroban_state_lifecycle, classic_issuer_controls, soroban_contract_wasm
+```

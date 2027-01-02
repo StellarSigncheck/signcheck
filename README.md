@@ -134,12 +134,13 @@ Verify downloaded `v0.3.0` release tarballs against `SHA256SUMS`:
 grep 'x86_64-unknown-linux-gnu.tar.gz' SHA256SUMS | sha256sum -c -
 ```
 
-Starting with `v0.3.0`, all 4 release tarballs, `SHA256SUMS`, and `stellar-signcheck-v0.3.0-sbom.cdx.json` carry GitHub SLSA build provenance attestations (`actions/attest`, Sigstore v0.3 bundles). Verify them with GitHub CLI (`gh >= 2.49.0`; add `--deny-self-hosted-runners` on `gh >= 2.55.0`):
+Starting with `v0.3.0`, all 4 release tarballs, `SHA256SUMS`, and `stellar-signcheck-v0.3.0-sbom.cdx.json` carry GitHub SLSA build provenance attestations (`actions/attest`, Sigstore v0.3 bundles). GitHub CLI `v2.49.0` or later (`gh >= 2.49.0`) supports `gh attestation verify` and the `--deny-self-hosted-runners` flag:
 
 ```bash
 gh attestation verify stellar-signcheck-v0.3.0-x86_64-unknown-linux-gnu.tar.gz \
   --repo StellarSigncheck/signcheck \
-  --signer-workflow StellarSigncheck/signcheck/.github/workflows/release.yml
+  --signer-workflow StellarSigncheck/signcheck/.github/workflows/release.yml \
+  --deny-self-hosted-runners
 ```
 
 `v0.1.0` and `v0.2.0` releases do **not** have SLSA build provenance attestations and are verified via `SHA256SUMS`.
